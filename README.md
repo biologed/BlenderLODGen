@@ -2,18 +2,20 @@
 
 [![Build extension](https://github.com/biologed/BlenderLODGen/actions/workflows/build.yml/badge.svg)](https://github.com/biologed/BlenderLODGen/actions/workflows/build.yml)
 
-Fork of [F1dg3tXD/LODGen](https://github.com/F1dg3tXD/LODGen), with create-only batch generation, explicit single-level rebuilding and automated Blender Extension packaging.
-The manifest requires Blender **4.5 or newer**; CI builds, checks registration and runs synthetic generation regressions on **4.5.1** and **5.3.1**.
-Blender 6 is not currently tested.
+Fork of [F1dg3tXD/LODGen](https://github.com/F1dg3tXD/LODGen), with explicit reduction profiles, protected vertices and single-level rebuilding.
+**Supported/tested Blender version: 5.3.1 only.** CI and downloads are pinned to this current release.
+Older versions, including 4.5, are no longer supported or tested. Future releases need a new validation pass;
+the minimum version in the manifest is not a claim that every newer version is supported.
 
 **LODGen** is a Blender addon designed to simplify Level of Detail (LOD) creation for game assets.
 Create independent editable LOD snapshots using Blender's built-in Decimate modifier.
 
 > [!WARNING]
-> Version 0.2.0 targets **static meshes**, not automatic retopology or export.
+> Version 0.3.0 targets **static meshes**, not automatic retopology or export.
 > Creation never overwrites existing sets. A separate rebuild action can replace one derived mesh
 > only after confirmation; Source, LOD0 and other levels are protected.
-> Per-part simplification and visual checks on real assets are still separate work.
+> Profiles do not infer wood/metal roles from names and do not guarantee the full silhouette or holes.
+> Protection may keep more triangles than requested; the actual count and reason are reported.
 > Inspect silhouettes, thin parts, UVs and shading before accepting any generated level.
 
 ---
@@ -36,6 +38,7 @@ Select source meshes in Object Mode, add them to the list, then create a new LOD
 - All newly created data is rolled back if any source fails; temporary meshes are removed on success.
 - Explicit Source/LOD viewport preview in **N → Create → LODGen**.
 - Confirmed rebuild of one derived level from the previous LOD, with stale-confirmation checks and rollback.
+- Per-source General / Hard Surface / Thin Parts recipes and explicit binary-weight protection groups.
 
 ---
 
@@ -63,6 +66,47 @@ The fork refuses registration if LODGen's Scene properties are already present.
 4. Click **Create New LOD Sets**.
 5. Select an entry in the list and use **Source** or **LOD0/LOD1/…** under **Preview**.
 
+### Profiles and protected vertices
+
+Select an entry and set its recipe before creation or a confirmed rebuild:
+
+| Profile | Reduction | Guards |
+|---|---|---|
+| **General** | Native Collapse | Optional fixed vertices |
+| **Hard Surface** | Planar pre-pass, then Collapse | Rendered components, oriented bounds, optional fixed vertices |
+| **Thin Parts** | Collapse without planar dissolving | Rendered components, oriented bounds, optional fixed vertices |
+
+Different mesh objects in the same batch can have different recipes. The add-on does not split a combined
+mesh into guessed wood/metal categories or remove small components by name/size.
+**Planar Angle** controls the Hard Surface pre-pass. Its delimiters are Normal, Material, Seam, Sharp and UV;
+these delimiters apply to the planar pass, not to the subsequent Collapse stage.
+Planar can get below the requested triangle budget without padding the mesh back up.
+
+For **Protect Group**, choose an existing vertex group: weight **1 means fixed**, weight **0 means free**.
+Fractional weights and empty/missing groups are refused, not treated as locks.
+Evaluated weights must remain binary too: a modifier that interpolates the mask can cause refusal.
+When enabling protection on an older unprotected chain, repaint a binary mask or rebuild from LOD1 in order;
+the add-on does not threshold interpolated weights behind your back.
+Blender's Collapse influence is inverted so fully weighted vertices cannot participate in edge collapses;
+the result is also checked for those vertex identities, exact positions and rendered membership.
+If planar dissolving breaks the guards, that pre-pass is skipped.
+For a rebuild the group must exist on the previous LOD; input/target group definitions must still match.
+The controls never create groups or paint weights on the source.
+
+Hard Surface and Thin Parts track face-connected components through private point attributes.
+Their bounds are measured in fixed object-local PCA axes from the input geometry. **Bounds Error (%)** limits the change
+of each measured axis independently, including a thin axis; default **5%** with a small numerical tolerance.
+Loose authoring edges do not join otherwise separate rendered parts.
+This is a component/bounds guard, not a proof of surface distance, preserved holes, or unchanged silhouette.
+The tolerance is relative to each operation's current input, not a global LOD0 bound; deviations can accumulate across levels.
+Mark critical rims, corners and endpoints explicitly when needed.
+
+If a result fails the guards, the add-on makes at most four native reduction attempts with progressively
+larger budgets, then keeps a copy of the full input if needed. No geometry is silently deleted to hit a percentage.
+A **limited** warning means the requested ratio was not achieved. Actual triangle counts and recipe/reduction
+reports are saved on each owned LOD Object (`_lodgen_recipe`, `_lodgen_reduction`).
+Temporary identity attributes are removed before handoff; Source and LOD0 geometry remain unchanged.
+
 Creation leaves source geometry, materials, transforms, selection and visibility unchanged.
 Snapshots are grouped under `LODGen — <source name>` and initially hidden in every view layer.
 They are disabled for rendering: the original keeps its previous render visibility.
@@ -74,7 +118,7 @@ Use **Source** to return to the original before editing it.
 ### Rebuild one derived level
 
 1. Select the source entry in the list. The original source may remain hidden while previewing a LOD.
-2. Under **Rebuild one derived level**, choose **Target LOD** (`1` or higher) and **Rebuild Ratio**.
+2. Set the entry's recipe, then choose **Target LOD** (`1` or higher) and **Rebuild Ratio**.
 3. Click **Rebuild LOD…**, review the input and target triangle counts, check
    **Discard mesh edits on this LOD**, and confirm.
 
@@ -85,7 +129,7 @@ The target Object, parent, transforms, collection links, material bindings, sele
 only its mesh is replaced, together with the recorded triangle count/rebuild ratio.
 The selected mesh's geometry, UVs, colors, weights and custom normals are replaced by the reduced input.
 
-The confirmation token covers the actual input geometry and target data. Changing either while the
+The confirmation token covers the recipe, actual input geometry and target data. Changing any of them while the
 dialog is open invalidates the request. Evaluation or installation errors restore the old target mesh and metadata.
 The operator has native Undo support; it does not offer a last-operation adjustment panel that could bypass confirmation.
 
@@ -113,7 +157,7 @@ For this safety stage:
 - Other supported modifiers are evaluated at the current frame. The snapshots are not live modifier stacks;
   animation through external modifier dependencies is not preserved or comprehensively diagnosed.
 - Ratios are targets, not a visual-quality guarantee or an exact budget for every topology.
-  Decimate can lose small islands or thin details; component-specific protection is not implemented yet.
+  General may lose unprotected small islands; guarded profiles may keep extra triangles instead.
 - This version does not merge materials, bake textures, create colliders, save `.blend` files or export to a game engine.
 
 ---
@@ -126,11 +170,12 @@ Create a `dist/` directory if it does not exist, then use Blender's own extensio
 ```shell
 blender --background --factory-startup --command extension validate .
 blender --background --factory-startup --command extension build --source-dir . --output-dir dist
-blender --background --factory-startup --command extension validate dist/lod_gen-0.2.0.zip
-blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/check_package.py -- dist/lod_gen-0.2.0.zip --register --tests
+blender --background --factory-startup --command extension validate dist/lod_gen-0.3.0.zip
+blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/check_package.py -- dist/lod_gen-0.3.0.zip --register --tests
 ```
 
-Replace `0.2.0` with the version in `blender_manifest.toml` when it changes.
+Replace `0.3.0` with the version in `blender_manifest.toml` when it changes.
+NumPy is provided by the supported Blender distribution; the extension does not download dependencies.
 The `[build].paths` list controls the package contents; add new runtime modules/assets there.
 The installer excludes repository metadata, CI scripts and build output.
 The check imports the built ZIP from a temporary directory and registers/unregisters twice.
@@ -140,10 +185,10 @@ It never opens or saves a user `.blend` or preferences.
 
 ### GitHub Actions and releases
 
-- Pushes to `main`, pull requests and **Run workflow** validate/build the ZIP on both CI Blender versions.
+- Pushes to `main`, pull requests and **Run workflow** validate/build the ZIP on the single supported Blender release.
 - The ZIP built with Blender 5.3.1 is uploaded directly as an artifact, without an extra ZIP wrapper.
 - A pushed tag **`v<manifest version>`** publishes the tested ZIP and `SHA256SUMS` to GitHub Releases
-  only after both matrix jobs pass. A mismatched tag fails, and an existing release is not overwritten.
+  only after the build/tests pass. A mismatched tag fails, and an existing release is not overwritten.
 - No personal access token or repository secrets are required: publishing uses `GITHUB_TOKEN`
   with write permission only in the release job.
 - GitHub Actions and Blender downloads are pinned to commit SHAs and SHA-256 checksums respectively.
@@ -153,13 +198,15 @@ For a new release, update the version in `blender_manifest.toml` (and the legacy
 in `__init__.py` while it remains), then commit and push those changes before tagging. For example:
 
 ```shell
-git tag v0.2.1
-git push origin v0.2.1
+git tag v0.3.1
+git push origin v0.3.1
 ```
 
 If GitHub has disabled workflows in the fork, enable them in its **Actions** tab first.
 These checks cover packaging, registration and synthetic generation/rebuild behavior, not real-asset visual quality,
 the interactive confirmation dialog or export compatibility.
+When updating the supported Blender release, update the version/checksum in the workflow, manifest minimum
+and legacy `bl_info` metadata together, and run the complete synthetic suite before claiming support.
 
 ---
 

@@ -16,28 +16,16 @@ concurrency:
 
 jobs:
   build:
-    name: Blender ${{ matrix.version }}
+    name: Blender 5.3.1
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - version: "4.5.1"
-            series: "4.5"
-            sha256: "085a7ed4ed80c3cb66783bad76f236f39897de5d33884abd133e0c6db94c0f14"
-            publish: false
-          - version: "5.3.1"
-            series: "5.3"
-            sha256: "32949925325bb85ee4273ea4c05841aa7abad81c5549c1543409f6824bc182fe"
-            publish: true
     outputs:
       artifact-name: ${{ steps.package.outputs.filename }}
     env:
       PYTHONDONTWRITEBYTECODE: "1"
-      BLENDER_VERSION: ${{ matrix.version }}
-      BLENDER_SERIES: ${{ matrix.series }}
-      BLENDER_SHA256: ${{ matrix.sha256 }}
+      BLENDER_VERSION: "5.3.1"
+      BLENDER_SERIES: "5.3"
+      BLENDER_SHA256: "32949925325bb85ee4273ea4c05841aa7abad81c5549c1543409f6824bc182fe"
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -119,7 +107,6 @@ jobs:
           fi
 
       - name: Upload installable ZIP
-        if: matrix.publish
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: dist/*.zip

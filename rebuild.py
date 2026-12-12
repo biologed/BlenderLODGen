@@ -9,6 +9,7 @@ import math
 import bpy
 
 from . import generation as g
+from . import simplify
 
 
 @dataclass(frozen=True)
@@ -20,6 +21,7 @@ class RebuildPlan:
     ratio: float
     current_triangles: int
     input_triangles: int
+    recipe: str
 
 
 @dataclass(frozen=True)
@@ -28,6 +30,9 @@ class RebuildResult:
     triangles: int
     retained_previous_mesh: bool
     cleanup_warning: str = ""
+    limited: bool = False
+    requested_triangles: int = 0
+    reason: str = ""
 
 
 def _plain(value):
@@ -228,9 +233,10 @@ def _state(context, source, root, previous, target):
     }
 
 
-def prepare(context, source, level, ratio=0.5):
+def prepare(context, source, level, ratio=0.5, *, settings=None):
     """Return labels and a content token, without keeping any new datablocks."""
     root, previous, target = _preflight(context, source, level, ratio)
+    settings = g._validate_settings(settings or simplify.Settings(), previous)
     ratio = float(ratio)
     before = _json(_state(context, source, root, previous, target))
     with g._Staging() as staging:
@@ -241,42 +247,42 @@ def prepare(context, source, level, ratio=0.5):
         if len(mesh.materials) != len(target.material_slots):
             raise g.GenerationError("Evaluated material layout differs from the target bindings")
         input_digest = _mesh_digest(mesh)
+        # Validate group weights on evaluated data as well as the editable input.
+        try:
+            simplify._Guard(mesh, previous, settings)
+        except simplify.ReductionError as error:
+            raise g.GenerationError(str(error)) from error
     _preflight(context, source, level, ratio)
     if before != _json(_state(context, source, root, previous, target)):
         raise g.GenerationError("Scene data changed while preparing the rebuild; try again")
     token = hashlib.sha256(
-        before + _json([level, ratio, input_triangles, input_digest])
+        before + _json([level, ratio, input_triangles, input_digest, settings.encoded()])
     ).hexdigest()
     return RebuildPlan(
         token, source.name, target.name, level, ratio,
-        g.triangle_count(target.data), input_triangles,
+        g.triangle_count(target.data), input_triangles, settings.encoded(),
     )
 
 
-def _build_candidate(context, previous, ratio, staging):
+def _build_candidate(context, previous, ratio, staging, settings):
     collection, mesh = _snapshot(context, previous, staging)
-    temporary = staging.copy_object(previous, mesh, collection, "__LODGen_reduce__")
-    temporary.hide_viewport = False
-    modifier = temporary.modifiers.new("LODGen rebuild", "DECIMATE")
-    modifier.decimate_type = "COLLAPSE"
-    modifier.ratio = ratio
-    modifier.use_collapse_triangulate = True
-    modifier.use_symmetry = False
-    candidate = g._evaluated_mesh(context, temporary, staging)
-    staging.discard_temporary(temporary, mesh)
+    candidate, report = g._reduce_mesh(context, previous, mesh, collection, staging, ratio, settings)
+    staging.discard_mesh(mesh)
     staging.discard_collection(collection)
-    return candidate
+    return candidate, report
 
 
 def _install_mesh(target, mesh):
     target.data = mesh
 
 
-def _record_rebuild(root, target, level, ratio, triangles):
+def _record_rebuild(root, target, level, ratio, triangles, settings, report):
     counts = list(root[g.TRIANGLES_KEY])
     counts[level] = triangles
     root[g.TRIANGLES_KEY] = counts
     target["_lodgen_rebuild_ratio"] = ratio
+    target[g.RECIPE_KEY] = settings.encoded()
+    target[g.REDUCTION_KEY] = report.encoded()
 
 
 def _owned_disposable(mesh, set_id, level):
@@ -293,46 +299,49 @@ def _remove_owned_mesh(mesh):
     bpy.data.meshes.remove(mesh)
 
 
-def rebuild(context, source, level, ratio=0.5, *, confirmed=False, token=""):
+def rebuild(context, source, level, ratio=0.5, *, confirmed=False, token="", settings=None):
     """Replace only the selected mesh after explicit, non-stale confirmation."""
     if not confirmed or not token:
         raise g.GenerationError("Explicit confirmation and a fresh rebuild token are required")
-    plan = prepare(context, source, level, ratio)
+    plan = prepare(context, source, level, ratio, settings=settings)
     if token != plan.token:
         raise g.GenerationError("Rebuild confirmation is stale; reopen the confirmation dialog")
     ratio = plan.ratio
     root, previous, target = _preflight(context, source, level, ratio)
+    settings = g._validate_settings(settings or simplify.Settings(), previous)
     old_mesh = target.data
     old_pointer = old_mesh.as_pointer()
     old_counts = list(root[g.TRIANGLES_KEY])
-    ratio_key = "_lodgen_rebuild_ratio"
-    old_ratio = target.get(ratio_key)
-    had_ratio = ratio_key in target
+    metadata = {
+        key: (key in target, target.get(key))
+        for key in ("_lodgen_rebuild_ratio", g.RECIPE_KEY, g.REDUCTION_KEY)
+    }
     with g._Staging() as staging:
-        mesh = _build_candidate(context, previous, ratio, staging)
+        mesh, report = _build_candidate(context, previous, ratio, staging, settings)
         triangles = g.triangle_count(mesh)
         if triangles == 0 or triangles > plan.input_triangles:
             raise g.GenerationError("The rebuilt level is empty or unexpectedly larger than its input")
         if len(mesh.materials) != len(target.material_slots):
             raise g.GenerationError("Rebuilding changed the material layout; the target was not replaced")
         # A handler/script may have edited the input or target during evaluation.
-        if prepare(context, source, level, ratio).token != token:
+        if prepare(context, source, level, ratio, settings=settings).token != token:
             raise g.GenerationError("Scene data changed during rebuilding; the target was not replaced")
         mesh[g.MESH_SET_KEY] = root[g.SET_KEY]
         mesh[g.MESH_LEVEL_KEY] = level
         bindings = _bindings(target)
         try:
             _install_mesh(target, mesh)
-            _record_rebuild(root, target, level, ratio, triangles)
+            _record_rebuild(root, target, level, ratio, triangles, settings, report)
             if _bindings(target) != bindings:
                 raise g.GenerationError("Mesh replacement changed object bindings")
         except Exception:
             target.data = old_mesh
             root[g.TRIANGLES_KEY] = old_counts
-            if had_ratio:
-                target[ratio_key] = old_ratio
-            elif ratio_key in target:
-                del target[ratio_key]
+            for key, (existed, value) in metadata.items():
+                if existed:
+                    target[key] = value
+                elif key in target:
+                    del target[key]
             raise
         staging.committed = True
     retained = True
@@ -346,4 +355,7 @@ def rebuild(context, source, level, ratio=0.5, *, confirmed=False, token=""):
         # dereference an ID that a failing cleanup hook may already have freed.
         cleanup_warning = f"{type(error).__name__}: {error}"
         retained = any(mesh.as_pointer() == old_pointer for mesh in bpy.data.meshes)
-    return RebuildResult(target.name, triangles, retained, cleanup_warning)
+    return RebuildResult(
+        target.name, triangles, retained, cleanup_warning,
+        report.limited, report.requested_triangles, report.reason,
+    )

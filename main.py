@@ -1,13 +1,38 @@
+import json
+import math
+
 import bpy
-from bpy.props import BoolProperty, CollectionProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
+from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
 from bpy.types import Operator, Panel, PropertyGroup, UIList
 
 from . import generation
 from . import rebuild as rebuilding
+from . import simplify
 
 
 class LODGenObject(PropertyGroup):
     object_ref: PointerProperty(name="Object", type=bpy.types.Object)
+    profile: EnumProperty(name="Profile", items=simplify.PROFILES, default="GENERAL")
+    protected_group: StringProperty(
+        name="Protect Group",
+        description="Existing vertex group with binary weights: 1 = fixed vertex, 0 = free",
+    )
+    planar_angle: FloatProperty(
+        name="Planar Angle", subtype="ANGLE", default=math.radians(1),
+        min=0.0, max=math.radians(15),
+    )
+    bounds_error_percent: FloatProperty(
+        name="Bounds Error (%)", default=5.0, min=0.0, max=25.0,
+        description="Maximum change of each measured component extent; not a full silhouette guarantee",
+    )
+
+
+def _entry_settings(entry):
+    if entry is None:
+        return simplify.Settings()
+    return simplify.Settings(
+        entry.profile, entry.protected_group, entry.planar_angle, entry.bounds_error_percent / 100,
+    )
 
 
 class LODGenProperties(PropertyGroup):
@@ -37,10 +62,15 @@ class LODGenProperties(PropertyGroup):
 
 
 def _active_source(context):
+    entry = _active_entry(context)
+    return entry.object_ref if entry else None
+
+
+def _active_entry(context):
     props = context.scene.lodgen_props
     index = context.scene.lodgen_list_index
     if 0 <= index < len(props.objects):
-        return props.objects[index].object_ref
+        return props.objects[index]
     return None
 
 
@@ -49,6 +79,7 @@ class LODGEN_UL_ObjectList(UIList):
                   active_data, active_propname, index):
         obj = item.object_ref
         layout.label(text=obj.name if obj else "<missing>", icon="MESH_DATA")
+        layout.prop(item, "profile", text="")
 
 
 class LODGEN_OT_AddSelected(Operator):
@@ -111,6 +142,10 @@ class LODGEN_OT_GenerateLODs(Operator):
                 [item.object_ref for item in props.objects],
                 ratio=props.decimation_scale,
                 count=props.iterations,
+                settings_by_source={
+                    item.object_ref: _entry_settings(item) for item in props.objects
+                    if item.object_ref is not None
+                },
             )
         except generation.GenerationError as error:
             self.report({"WARNING"}, str(error))
@@ -119,6 +154,12 @@ class LODGEN_OT_GenerateLODs(Operator):
             self.report({"ERROR"}, f"Generation failed; new data rolled back: {error}")
             return {"CANCELLED"}
         self.report({"INFO"}, f"Created {len(results)} LOD set(s); use Preview to inspect them")
+        limited = [
+            obj for _, _, levels in results for obj in levels[1:]
+            if json.loads(obj[generation.REDUCTION_KEY])["limited"]
+        ]
+        if limited:
+            self.report({"WARNING"}, f"{len(limited)} level(s) kept extra triangles for protection or minimum mesh size")
         return {"FINISHED"}
 
 
@@ -161,6 +202,7 @@ class LODGEN_OT_Rebuild(Operator):
     target_label: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
     current_triangles: IntProperty(options={"HIDDEN", "SKIP_SAVE"})
     input_triangles: IntProperty(options={"HIDDEN", "SKIP_SAVE"})
+    recipe_label: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
 
     @classmethod
     def poll(cls, context):
@@ -170,7 +212,10 @@ class LODGEN_OT_Rebuild(Operator):
         self.confirm_replace = False
         self.request_token = ""
         try:
-            plan = rebuilding.prepare(context, _active_source(context), self.level, self.ratio)
+            plan = rebuilding.prepare(
+                context, _active_source(context), self.level, self.ratio,
+                settings=_entry_settings(_active_entry(context)),
+            )
         except generation.GenerationError as error:
             self.report({"WARNING"}, str(error))
             return {"CANCELLED"}
@@ -179,6 +224,7 @@ class LODGEN_OT_Rebuild(Operator):
         self.target_label = plan.target_name
         self.current_triangles = plan.current_triangles
         self.input_triangles = plan.input_triangles
+        self.recipe_label = plan.recipe
         return context.window_manager.invoke_props_dialog(self, width=460)
 
     def draw(self, context):
@@ -186,7 +232,12 @@ class LODGEN_OT_Rebuild(Operator):
         layout.label(text=f"Source entry: {self.source_label}")
         layout.label(text=f"Replace: {self.target_label} ({self.current_triangles:,} tri)")
         layout.label(text=f"Input: LOD{self.level - 1}, {self.input_triangles:,} tri")
+        recipe = json.loads(self.recipe_label) if self.recipe_label else {}
+        layout.label(text=f"Profile: {recipe.get('profile', 'GENERAL')}")
+        if recipe.get("protected_group"):
+            layout.label(text=f"Fixed vertices: {recipe['protected_group']}")
         layout.label(text=f"Ratio: {self.ratio:.1%} — target about {int(self.input_triangles * self.ratio):,} tri")
+        layout.label(text="Protection can keep more triangles than the target.")
         layout.label(text="Source, LOD0 and other levels will not be rebuilt.")
         layout.label(text="Selected mesh edits, UVs and normals will be replaced.", icon="ERROR")
         layout.prop(self, "confirm_replace")
@@ -196,6 +247,7 @@ class LODGEN_OT_Rebuild(Operator):
             result = rebuilding.rebuild(
                 context, _active_source(context), self.level, self.ratio,
                 confirmed=self.confirm_replace, token=self.request_token,
+                settings=_entry_settings(_active_entry(context)),
             )
         except generation.GenerationError as error:
             self.report({"WARNING"}, str(error))
@@ -204,6 +256,11 @@ class LODGEN_OT_Rebuild(Operator):
             self.report({"ERROR"}, f"Rebuild failed; target mesh restored: {error}")
             return {"CANCELLED"}
         self.report({"INFO"}, f"Rebuilt {result.target_name}: {result.triangles:,} triangles; other levels kept")
+        if result.limited:
+            self.report(
+                {"WARNING"},
+                f"Requested {result.requested_triangles:,} tri; kept {result.triangles:,}: {result.reason}",
+            )
         if result.cleanup_warning:
             self.report({"WARNING"}, f"Rebuild succeeded, but old-mesh cleanup reported: {result.cleanup_warning}")
         elif result.retained_previous_mesh:
@@ -226,11 +283,23 @@ class LODGEN_PT_MainPanel(Panel):
         column = row.column(align=True)
         column.operator("lodgen.add_selected", icon="ADD", text="")
         column.operator("lodgen.remove_selected", icon="REMOVE", text="")
+        entry = _active_entry(context)
+        source = entry.object_ref if entry else None
+        if entry and source:
+            box = layout.box()
+            box.label(text="Recipe for this source entry")
+            box.prop(entry, "profile")
+            if entry.profile == "HARD_SURFACE":
+                box.prop(entry, "planar_angle")
+            if entry.profile != "GENERAL":
+                box.prop(entry, "bounds_error_percent")
+            box.prop_search(entry, "protected_group", source, "vertex_groups")
+            box.label(text="Protection weights: 1 = fixed, 0 = free")
+            box.label(text="Applies to creation / next confirmed rebuild")
         layout.prop(props, "decimation_scale")
         layout.prop(props, "iterations")
         layout.operator("lodgen.generate_lods", icon="MOD_DECIM")
         layout.label(text="Create only — existing levels are kept", icon="LOCKED")
-        source = _active_source(context)
         roots = generation.source_sets(context.scene, source) if source else []
         if len(roots) == 1:
             box = layout.box()
@@ -245,6 +314,13 @@ class LODGEN_PT_MainPanel(Panel):
                 box.label(text="Rebuild one derived level")
                 box.prop(props, "rebuild_level")
                 box.prop(props, "rebuild_ratio")
+                inputs = [
+                    obj for obj in roots[0].all_objects
+                    if obj.get(generation.SET_KEY) == roots[0].get(generation.SET_KEY)
+                    and obj.get(generation.LEVEL_KEY) == props.rebuild_level - 1
+                ]
+                if entry and len(inputs) == 1:
+                    box.prop_search(entry, "protected_group", inputs[0], "vertex_groups", text="Input Protect Group")
                 row = box.row()
                 row.enabled = 1 <= props.rebuild_level < len(counts)
                 operator = row.operator("lodgen.rebuild", text=f"Rebuild LOD{props.rebuild_level}…", icon="FILE_REFRESH")

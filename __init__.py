@@ -1,9 +1,9 @@
 bl_info = {
     "name": "LODGen",
-    "description": "Create static LODs and explicitly rebuild one selected level",
+    "description": "Static LOD profiles, protected vertices and confirmed rebuilding",
     "author": "F1dg3t, biologed",
-    "version": (0, 2, 0),
-    "blender": (4, 5, 0),
+    "version": (0, 3, 0),
+    "blender": (5, 3, 1),
     "location": "View3D > Sidebar > Create Tab > LODGen",
     "warning": "",
     "doc_url": "https://github.com/biologed/BlenderLODGen",
@@ -11,8 +11,9 @@ bl_info = {
 }
 
 import importlib
-from . import generation, rebuild, main
+from . import simplify, generation, rebuild, main
 
+importlib.reload(simplify)
 importlib.reload(generation)
 importlib.reload(rebuild)
 importlib.reload(main)

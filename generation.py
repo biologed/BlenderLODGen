@@ -5,6 +5,7 @@ import uuid
 from array import array
 
 import bpy
+from . import simplify
 
 
 SCHEMA_KEY = "_lodgen_schema"
@@ -15,6 +16,8 @@ COUNT_KEY = "_lodgen_count"
 TRIANGLES_KEY = "_lodgen_triangles"
 MESH_SET_KEY = "_lodgen_mesh_set"
 MESH_LEVEL_KEY = "_lodgen_mesh_level"
+RECIPE_KEY = "_lodgen_recipe"
+REDUCTION_KEY = "_lodgen_reduction"
 SCHEMA = "blenderlodgen.static.v1"
 MAX_LEVELS = 8
 UNSUPPORTED_MODIFIERS = {
@@ -153,6 +156,12 @@ class _Staging:
         self.collections.remove(collection)
         bpy.data.collections.remove(collection)
 
+    def discard_mesh(self, mesh):
+        if mesh.users:
+            raise RuntimeError("Cannot discard a temporary mesh that still has users")
+        self.meshes.remove(mesh)
+        bpy.data.meshes.remove(mesh)
+
 
 def _evaluated_mesh(context, obj, staging):
     context.view_layer.update()
@@ -180,9 +189,30 @@ def _same_transform(first, second):
     )
 
 
-def generate(context, sources, ratio=0.5, count=3):
+def _validate_settings(settings, obj):
+    try:
+        return simplify.validate(settings, obj)
+    except simplify.ReductionError as error:
+        raise GenerationError(str(error)) from error
+
+
+def _reduce_mesh(context, template, input_mesh, collection, staging, ratio, settings):
+    try:
+        return simplify.reduce(
+            context, template, input_mesh, collection, staging, ratio, settings, _evaluated_mesh
+        )
+    except simplify.ReductionError as error:
+        raise GenerationError(str(error)) from error
+
+
+def generate(context, sources, ratio=0.5, count=3, *, settings_by_source=None):
     """All-or-nothing creation; sources, context and previous results stay intact."""
     sources = _preflight(context, list(sources), ratio, count)
+    recipes = {
+        source: _validate_settings(
+            (settings_by_source or {}).get(source, simplify.Settings()), source
+        ) for source in sources
+    }
     context.view_layer.update()
     results = []
     with _Staging() as staging:
@@ -197,22 +227,13 @@ def generate(context, sources, ratio=0.5, count=3):
             counts = []
             previous_mesh = None
             for level in range(count):
+                report = None
                 if level == 0:
                     mesh = _evaluated_mesh(context, source, staging)
                 else:
-                    temporary_mesh = previous_mesh.copy()
-                    staging.meshes.append(temporary_mesh)
-                    temporary = staging.copy_object(
-                        source, temporary_mesh, root, "__LODGen_evaluation__"
+                    mesh, report = _reduce_mesh(
+                        context, source, previous_mesh, root, staging, ratio, recipes[source]
                     )
-                    modifier = temporary.modifiers.new("LODGen Decimate", "DECIMATE")
-                    modifier.decimate_type = "COLLAPSE"
-                    # Constant ratio to the previous level, NOT ratio ** level.
-                    modifier.ratio = ratio
-                    modifier.use_collapse_triangulate = True
-                    modifier.use_symmetry = False
-                    mesh = _evaluated_mesh(context, temporary, staging)
-                    staging.discard_temporary(temporary, temporary_mesh)
                 triangles = triangle_count(mesh)
                 if triangles == 0:
                     raise GenerationError(f"{source.name}: LOD{level} became empty; use a larger ratio")
@@ -222,6 +243,9 @@ def generate(context, sources, ratio=0.5, count=3):
                 obj = staging.copy_object(source, mesh, collection, f"{source.name}_LOD{level}")
                 obj[SET_KEY] = set_id
                 obj[LEVEL_KEY] = level
+                obj[RECIPE_KEY] = recipes[source].encoded()
+                if report:
+                    obj[REDUCTION_KEY] = report.encoded()
                 mesh[MESH_SET_KEY] = set_id
                 mesh[MESH_LEVEL_KEY] = level
                 context.view_layer.update()

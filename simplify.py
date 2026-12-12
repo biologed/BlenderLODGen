@@ -1,0 +1,295 @@
+"""Explicit reduction recipes and measured guards, operating on private copies."""
+
+from dataclasses import asdict, dataclass
+import json
+import math
+import uuid
+
+import numpy as np
+
+
+PROFILES = (
+    ("GENERAL", "General", "Collapse with the requested triangle ratio"),
+    ("HARD_SURFACE", "Hard Surface", "Planar pre-pass, then Collapse; guard parts and measured bounds"),
+    ("THIN", "Thin Parts", "Collapse without planar dissolving; guard parts and measured bounds"),
+)
+PLANAR_DELIMITERS = {"NORMAL", "MATERIAL", "SEAM", "SHARP", "UV"}
+
+
+class ReductionError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class Settings:
+    profile: str = "GENERAL"
+    protected_group: str = ""
+    planar_angle: float = math.radians(1)
+    bounds_error: float = 0.05
+
+    def encoded(self):
+        values = {"profile": self.profile, "protected_group": self.protected_group}
+        if self.profile != "GENERAL":
+            values["bounds_error"] = float(np.float32(self.bounds_error))
+        if self.profile == "HARD_SURFACE":
+            values["planar_angle"] = float(np.float32(self.planar_angle))
+        return json.dumps(values, sort_keys=True, allow_nan=False)
+
+
+@dataclass(frozen=True)
+class Report:
+    profile: str
+    input_triangles: int
+    requested_triangles: int
+    actual_triangles: int
+    protected_vertices: int
+    guarded_components: int
+    attempts: int
+    planar_applied: bool
+    limited: bool
+    reason: str
+
+    def encoded(self):
+        return json.dumps(asdict(self), sort_keys=True)
+
+
+def validate(settings, obj):
+    if not isinstance(settings, Settings) or settings.profile not in {item[0] for item in PROFILES}:
+        raise ReductionError("Choose a known simplification profile")
+    if not math.isfinite(settings.planar_angle) or not 0 <= settings.planar_angle <= math.radians(15) + 1e-7:
+        raise ReductionError("Planar angle must be between 0 and 15 degrees")
+    if not math.isfinite(settings.bounds_error) or not 0 <= settings.bounds_error <= 0.25:
+        raise ReductionError("Component bounds error must be between 0% and 25%")
+    if not isinstance(settings.protected_group, str):
+        raise ReductionError("Protection group must be a vertex-group name")
+    if settings.protected_group:
+        group = obj.vertex_groups.get(settings.protected_group)
+        if group is None:
+            raise ReductionError(f"{obj.name}: protection group {settings.protected_group!r} does not exist")
+        weights = [
+            item.weight for vertex in obj.data.vertices
+            for item in vertex.groups if item.group == group.index
+        ]
+        if any(weight not in (0.0, 1.0) for weight in weights):
+            raise ReductionError("Protection groups must use binary weights: 0 = free, 1 = fixed")
+        if not any(weight == 1.0 for weight in weights):
+            raise ReductionError("The protection group contains no fully weighted vertices")
+    return Settings(
+        settings.profile, settings.protected_group,
+        float(np.float32(min(settings.planar_angle, math.radians(15)))),
+        float(np.float32(settings.bounds_error)),
+    )
+
+
+def _triangles(mesh):
+    mesh.calc_loop_triangles()
+    return len(mesh.loop_triangles)
+
+
+def _parts(mesh):
+    """Face-connected vertex components; loose authoring edges do not join parts."""
+    parent = list(range(len(mesh.vertices)))
+
+    def find(index):
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    used = set()
+    for polygon in mesh.polygons:
+        vertices = list(polygon.vertices)
+        used.update(vertices)
+        first = find(vertices[0])
+        for index in vertices[1:]:
+            parent[find(index)] = first
+    components = {}
+    for index in sorted(used):
+        components.setdefault(find(index), []).append(index)
+    return list(components.values()), used
+
+
+def _positions(mesh):
+    values = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
+    mesh.vertices.foreach_get("co", values)
+    return values.reshape((-1, 3)).astype(np.float64)
+
+
+class _Guard:
+    def __init__(self, mesh, template, settings):
+        self.settings = settings
+        self.positions = _positions(mesh)
+        self.parts, self.rendered = _parts(mesh)
+        self.guard_parts = settings.profile != "GENERAL"
+        self.anchors = {}
+        if settings.protected_group:
+            index = template.vertex_groups[settings.protected_group].index
+            for vertex in mesh.vertices:
+                weights = [item.weight for item in vertex.groups if item.group == index]
+                if weights and weights[0] not in (0.0, 1.0):
+                    raise ReductionError("Evaluated protection weights are no longer binary")
+                if weights and weights[0] == 1.0:
+                    self.anchors[vertex.index + 1] = tuple(vertex.co)
+            if not self.anchors:
+                raise ReductionError("The evaluated input has lost the protection group")
+        self.bounds = {}
+        if self.guard_parts:
+            for label, indices in enumerate(self.parts, 1):
+                points = self.positions[indices]
+                center = points.mean(axis=0)
+                relative = points - center
+                _, axes = np.linalg.eigh(relative.T @ relative)
+                projected = relative @ axes
+                self.bounds[label] = (center, axes, projected.min(axis=0), projected.max(axis=0))
+        suffix = uuid.uuid4().hex
+        self.component_tag = f"__lodgen_parts_{suffix}" if self.guard_parts else ""
+        self.anchor_tag = f"__lodgen_pins_{suffix}" if self.anchors else ""
+
+    @property
+    def names(self):
+        return [name for name in (self.component_tag, self.anchor_tag) if name]
+
+    def stamp(self, mesh):
+        # Adding a layer can invalidate earlier RNA attribute handles.
+        if self.component_tag:
+            self.component_tag = mesh.attributes.new(name=self.component_tag, type="INT", domain="POINT").name
+        if self.anchor_tag:
+            self.anchor_tag = mesh.attributes.new(name=self.anchor_tag, type="INT", domain="POINT").name
+        if self.component_tag:
+            values = [0] * len(mesh.vertices)
+            for label, indices in enumerate(self.parts, 1):
+                for index in indices:
+                    values[index] = label
+            mesh.attributes[self.component_tag].data.foreach_set("value", values)
+        if self.anchor_tag:
+            mesh.attributes[self.anchor_tag].data.foreach_set(
+                "value", [index + 1 if index + 1 in self.anchors else 0 for index in range(len(mesh.vertices))]
+            )
+
+    def check(self, mesh):
+        parts, rendered = _parts(mesh)
+        if self.anchor_tag:
+            attribute = mesh.attributes.get(self.anchor_tag)
+            if attribute is None:
+                return "protected-vertex identities were lost"
+            found = set()
+            for vertex, item in zip(mesh.vertices, attribute.data):
+                label = item.value
+                if (
+                    label in self.anchors and tuple(vertex.co) == self.anchors[label]
+                    and ((label - 1 not in self.rendered) or vertex.index in rendered)
+                ):
+                    found.add(label)
+            if found != self.anchors.keys():
+                return "a protected vertex moved or disappeared"
+        if self.component_tag:
+            attribute = mesh.attributes.get(self.component_tag)
+            if attribute is None:
+                return "component identities were lost"
+            labels = [item.value for item in attribute.data]
+            mapped = {}
+            for indices in parts:
+                identities = {labels[index] for index in indices}
+                if len(identities) != 1:
+                    return "a component identity became ambiguous"
+                label = identities.pop()
+                if label not in self.bounds or label in mapped:
+                    return "a rendered component split or changed identity"
+                mapped[label] = indices
+            if mapped.keys() != self.bounds.keys():
+                return "a rendered component disappeared"
+            positions = _positions(mesh)
+            for label, indices in mapped.items():
+                center, axes, lower, upper = self.bounds[label]
+                projected = (positions[indices] - center) @ axes
+                # Relative to each measured axis, not the long axis of a thin part.
+                epsilon = 1e-6
+                tolerance = np.maximum((upper - lower) * self.settings.bounds_error, epsilon)
+                if (
+                    np.any(np.abs(projected.min(axis=0) - lower) > tolerance)
+                    or np.any(np.abs(projected.max(axis=0) - upper) > tolerance)
+                ):
+                    return "a component exceeded the oriented-bounds tolerance"
+        return ""
+
+    def strip(self, mesh):
+        for name in self.names:
+            attribute = mesh.attributes.get(name)
+            if attribute is not None:
+                mesh.attributes.remove(attribute)
+
+
+def reduce(context, template, input_mesh, collection, staging, ratio, settings, evaluate):
+    """Reduce a private mesh; relax the budget rather than silently break guards."""
+    input_count = _triangles(input_mesh)
+    requested = max(1, int(input_count * ratio))
+    guard = _Guard(input_mesh, template, settings)
+    working_mesh = input_mesh.copy()
+    staging.meshes.append(working_mesh)
+    working_mesh.use_fake_user = False
+    guard.stamp(working_mesh)
+    working = staging.copy_object(template, working_mesh, collection, "__LODGen_reduce__")
+    working.hide_viewport = False
+    planar_applied = False
+    reason = ""
+    if settings.profile == "HARD_SURFACE" and settings.planar_angle > 0:
+        modifier = working.modifiers.new("LODGen planar pre-pass", "DECIMATE")
+        modifier.decimate_type = "DISSOLVE"
+        modifier.angle_limit = settings.planar_angle
+        modifier.delimit = PLANAR_DELIMITERS
+        modifier.use_dissolve_boundaries = False
+        planar = evaluate(context, working, staging)
+        planar_reason = guard.check(planar)
+        if _triangles(planar) and _triangles(planar) <= input_count and not planar_reason:
+            staging.discard_temporary(working, working_mesh)
+            working_mesh = planar
+            working = staging.copy_object(template, working_mesh, collection, "__LODGen_reduce__")
+            working.hide_viewport = False
+            planar_applied = True
+        else:
+            staging.discard_mesh(planar)
+            working.modifiers.clear()
+            reason = "planar pre-pass skipped: " + (planar_reason or "invalid triangle count")
+    modifier = working.modifiers.new("LODGen Collapse", "DECIMATE")
+    modifier.decimate_type = "COLLAPSE"
+    modifier.use_collapse_triangulate = True
+    modifier.use_symmetry = False
+    if settings.protected_group:
+        # Blender skips collapse edges touching zero-influence vertices.
+        # Inverting binary weights makes group weight 1 an actual fixed vertex.
+        modifier.vertex_group = settings.protected_group
+        modifier.invert_vertex_group = True
+        modifier.vertex_group_factor = 1.0
+    base_count = _triangles(working_mesh)
+    trial_ratio = min(1.0, requested / max(1, base_count))
+    attempts = 0
+    accepted = None
+    for _ in range(4):
+        attempts += 1
+        modifier.ratio = trial_ratio
+        candidate = evaluate(context, working, staging)
+        count = _triangles(candidate)
+        failure = guard.check(candidate)
+        if 0 < count <= input_count and not failure:
+            accepted = candidate
+            break
+        reason = failure or "invalid triangle count"
+        staging.discard_mesh(candidate)
+        trial_ratio = (trial_ratio + 1.0) * 0.5
+    staging.discard_temporary(working, working_mesh)
+    if accepted is None:
+        accepted = input_mesh.copy()
+        staging.meshes.append(accepted)
+        accepted.use_fake_user = False
+        planar_applied = False
+        reason = "kept full input: " + reason
+    guard.strip(accepted)
+    actual = _triangles(accepted)
+    limited = actual > requested
+    if not limited and not reason.startswith("planar pre-pass skipped"):
+        reason = ""
+    return accepted, Report(
+        settings.profile, input_count, requested, actual, len(guard.anchors),
+        len(guard.parts) if guard.guard_parts else 0, attempts, planar_applied,
+        limited, reason if reason else ("protected topology or Blender's minimum mesh size" if limited else ""),
+    )

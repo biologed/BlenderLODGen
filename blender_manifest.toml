@@ -1,9 +1,9 @@
 schema_version = "1.0.0"
 
 id = "lod_gen"
-version = "0.2.0"
+version = "0.3.0"
 name = "LODGen"
-tagline = "Editable static LODs with safe single-level rebuilding"
+tagline = "Static LOD profiles with protection and confirmed rebuilding"
 maintainer = "biologed"
 type = "add-on"
 
@@ -14,10 +14,7 @@ website = "https://github.com/biologed/BlenderLODGen"
 # # https://docs.blender.org/manual/en/dev/advanced/extensions/tags.html
 tags = ["Modeling", "Mesh"]
 
-blender_version_min = "4.5.0"
-# # Optional: Blender version that the extension does not support, earlier versions are supported.
-# # This can be omitted and defined later on the extensions platform if an issue is found.
-# blender_version_max = "5.1.0"
+blender_version_min = "5.3.1"
 
 # License conforming to https://spdx.org/licenses/ (use "SPDX: prefix)
 # https://docs.blender.org/manual/en/dev/advanced/extensions/licenses.html
@@ -35,6 +32,7 @@ license = [
 [build]
 paths = [
   "__init__.py",
+  "simplify.py",
   "generation.py",
   "rebuild.py",
   "main.py",
