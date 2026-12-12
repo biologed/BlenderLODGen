@@ -12,6 +12,7 @@ from . import generation as g
 from . import simplify
 from . import appearance
 from . import budgets
+from . import materials
 
 
 @dataclass(frozen=True)
@@ -41,6 +42,15 @@ class RebuildResult:
     requested_triangles: int = 0
     reason: str = ""
     appearance_warning: str = ""
+
+
+@dataclass(frozen=True)
+class MaterialPlan:
+    token: str
+    target_name: str
+    before: int
+    after: int
+    vector: bool
 
 
 def _plain(value):
@@ -154,7 +164,7 @@ def _object_state(obj):
     }
 
 
-def _preflight(context, source, level, ratio):
+def _preflight(context, source, level, ratio, *, materials_only=False):
     if context.mode != "OBJECT":
         raise g.GenerationError("Switch to Object Mode before rebuilding a level")
     if isinstance(level, bool) or not isinstance(level, int) or level < 1:
@@ -191,13 +201,11 @@ def _preflight(context, source, level, ratio):
     if containing_scenes != [context.scene]:
         raise g.GenerationError("The LOD set must belong only to the active scene")
 
-    previous, target = g.level_object(root, level - 1), g.level_object(root, level)
-    g._validate_static_mesh(previous)
-    g._validate_static_mesh(target, require_faces=False)
-    if (
-        previous.data.library or previous.data.override_library
-        or target.data.library or target.data.override_library
-    ):
+    target = g.level_object(root, level)
+    if target == source:
+        raise g.GenerationError("The Source cannot be used as a derived target")
+    g._validate_static_mesh(target, require_faces=materials_only)
+    if target.data.library or target.data.override_library:
         raise g.GenerationError("Linked/override meshes cannot participate in a rebuild")
     if target.modifiers:
         raise g.GenerationError("Apply or remove modifiers on the target level before rebuilding it")
@@ -207,27 +215,53 @@ def _preflight(context, source, level, ratio):
         or target.users - int(target.use_fake_user) != 1
     ):
         raise g.GenerationError("The target object is shared or referenced outside its owned level")
-    if target.name not in context.view_layer.objects or previous.name not in context.view_layer.objects:
-        raise g.GenerationError("Enable both levels in the active view layer; viewport-hidden levels are supported")
+    if target.name not in context.view_layer.objects:
+        raise g.GenerationError("Enable the target level in the active view layer")
     context.view_layer.update()
+    if materials_only:
+        return root, None, target
+    if materials.KEY in target.data:
+        raise g.GenerationError("Restore Original Materials on the target before rebuilding its geometry")
+    previous = g.level_object(root, level - 1)
+    g._validate_static_mesh(previous)
+    if previous.data.library or previous.data.override_library:
+        raise g.GenerationError("Linked/override meshes cannot participate in a rebuild")
+    if previous.name not in context.view_layer.objects:
+        raise g.GenerationError("Enable both levels in the active view layer; viewport-hidden levels are supported")
     if not g._same_transform(previous.matrix_world, target.matrix_world):
         raise g.GenerationError("Align the previous and target world transforms before rebuilding")
-    if _bindings(previous) != _bindings(target):
+    bindings = _bindings(previous)
+    if materials.KEY in previous.data:
+        if previous.modifiers or any(slot.link != "DATA" for slot in previous.material_slots):
+            raise g.GenerationError("Restore the previous level's original materials before using modifiers or overrides")
+        try:
+            original = materials.original_slots(previous.data)
+        except materials.MaterialError as error:
+            raise g.GenerationError(str(error)) from error
+        bindings = ([("DATA", m.as_pointer() if m else None) for m in original], bindings[1])
+    if bindings != _bindings(target):
         raise g.GenerationError("Material bindings and vertex-group definitions must match the previous level")
     return root, previous, target
 
 
-def _snapshot(context, previous, staging):
+def _snapshot(context, previous, staging, *, with_template=False):
     """Evaluate a private visible copy; never unhide or edit the input level."""
     collection = staging.collection("__LODGen_rebuild__", context.scene.collection)
     mesh = previous.data.copy()
     staging.meshes.append(mesh)
     mesh.use_fake_user = False
+    if materials.KEY in mesh:
+        try:
+            materials.restore(mesh)
+        except materials.MaterialError as error:
+            raise g.GenerationError(str(error)) from error
     temporary = staging.copy_object(
         previous, mesh, collection, "__LODGen_input__", keep_modifiers=True
     )
     temporary.hide_viewport = False
     snapshot = g._evaluated_mesh(context, temporary, staging)
+    if with_template:
+        return collection, snapshot, temporary
     staging.discard_temporary(temporary, mesh)
     return collection, snapshot
 
@@ -261,7 +295,7 @@ def prepare(context, source, level, ratio=0.5, *, settings=None, from_lod0=False
     ratio = float(ratio)
     before = _json(_state(context, source, root, previous, target, baseline))
     with g._Staging() as staging:
-        _, mesh = _snapshot(context, previous, staging)
+        _, mesh, template = _snapshot(context, previous, staging, with_template=True)
         input_triangles = g.triangle_count(mesh)
         if input_triangles == 0:
             raise g.GenerationError("The evaluated previous level is empty")
@@ -284,13 +318,13 @@ def prepare(context, source, level, ratio=0.5, *, settings=None, from_lod0=False
         input_digest = _mesh_digest(mesh, skip_uv_coordinates=subsurf_only)
         appearance_schema = [
             [channel.name, channel.field, channel.width, channel.uv, channel.color]
-            for channel in appearance.channels_for(mesh, previous)
+            for channel in appearance.channels_for(mesh, template)
         ] if settings.surface_transfer else []
         if settings.far_error and settings.surface_transfer:
-            appearance_schema.append(sorted(appearance.tile_periods(previous).items()))
+            appearance_schema.append(sorted(appearance.tile_periods(template).items()))
         # Validate group weights on evaluated data as well as the editable input.
         try:
-            guard = simplify._Guard(mesh, previous, settings)
+            guard = simplify._Guard(mesh, template, settings)
             all_fixed = guard.user_anchor_count if guard.user_anchor_count == len(mesh.vertices) else 0
         except simplify.ReductionError as error:
             raise g.GenerationError(str(error)) from error
@@ -313,11 +347,12 @@ def prepare(context, source, level, ratio=0.5, *, settings=None, from_lod0=False
 
 
 def _build_candidate(context, previous, ratio, staging, settings, requested_triangles=None):
-    collection, mesh = _snapshot(context, previous, staging)
+    collection, mesh, template = _snapshot(context, previous, staging, with_template=True)
     candidate, report = g._reduce_mesh(
-        context, previous, mesh, collection, staging, ratio, settings,
+        context, template, mesh, collection, staging, ratio, settings,
         requested_triangles=requested_triangles,
     )
+    staging.discard_temporary(template, template.data)
     staging.discard_mesh(mesh)
     staging.discard_collection(collection)
     return candidate, report
@@ -349,6 +384,74 @@ def _owned_disposable(mesh, set_id, level):
 
 def _remove_owned_mesh(mesh):
     bpy.data.meshes.remove(mesh)
+
+
+def prepare_materials(context, source, level, settings):
+    """Bind the material-only action to this level's current editable mesh, not its predecessor."""
+    root, _, target = _preflight(context, source, level, 1, materials_only=True)
+    if not isinstance(settings, materials.Settings):
+        raise g.GenerationError("Invalid material settings")
+    mesh = target.data
+    try:
+        after = materials.inspect(target, settings)
+        fingerprint = materials.fingerprint(materials.used_materials(mesh))
+    except materials.MaterialError as error:
+        raise g.GenerationError(str(error)) from error
+    token = hashlib.sha256(_json([
+        context.scene.as_pointer(), context.view_layer.as_pointer(), source, root, root[g.SET_KEY],
+        level, _object_state(target), target.active_material_index, settings.encoded(), fingerprint,
+    ])).hexdigest()
+    vector = settings.mode in {"BAKE", "ATLAS"} and len(mesh.uv_layers) >= 8
+    return MaterialPlan(token, target.name, materials.draw_calls(mesh), after, vector)
+
+
+def update_materials(context, source, level, settings, *, confirmed=False, token=""):
+    """Swap a private mesh copy only after baking, validation and a fresh confirmation check."""
+    if not confirmed or not token:
+        raise g.GenerationError("Explicit confirmation is required to change LOD materials")
+    plan = prepare_materials(context, source, level, settings)
+    if plan.token != token:
+        raise g.GenerationError("Material confirmation is stale; reopen the dialog")
+    root, _, target = _preflight(context, source, level, 1, materials_only=True)
+    old = target.data
+    active = target.active_material_index
+    restoring = settings.mode == "KEEP"
+    assets = materials.owned_assets(old) if restoring else ([], [])
+    with g._Staging() as staging:
+        mesh = old.copy()
+        staging.meshes.append(mesh)
+        mesh.use_fake_user = False
+        try:
+            new_active = materials.apply(mesh, target.matrix_world, settings, staging, active=active)
+        except materials.MaterialError as error:
+            raise g.GenerationError(str(error)) from error
+        mesh[g.MESH_SET_KEY] = root[g.SET_KEY]
+        mesh[g.MESH_LEVEL_KEY] = level
+        if materials.draw_calls(mesh) != plan.after or g.triangle_count(mesh) != g.triangle_count(old):
+            raise g.GenerationError("Material output differs from the confirmed plan")
+        if prepare_materials(context, source, level, settings).token != token:
+            raise g.GenerationError("The target or shader changed while processing materials")
+        try:
+            _install_mesh(target, mesh)
+            target.active_material_index = new_active
+            if list(mesh.materials) != [slot.material for slot in target.material_slots]:
+                raise g.GenerationError("Material installation changed object bindings")
+        except Exception:
+            target.data = old
+            target.active_material_index = active
+            raise
+        staging.committed = True
+    try:
+        if _owned_disposable(old, root[g.SET_KEY], level):
+            _remove_owned_mesh(old)
+            for ids, collection in zip(assets, (bpy.data.materials, bpy.data.images)):
+                for block in ids:
+                    if (not block.users and not block.use_fake_user and not block.asset_data
+                            and not block.library and not block.override_library):
+                        collection.remove(block)
+    except Exception as error:
+        return f"Materials applied; previous data cleanup: {error}"
+    return ""
 
 
 def rebuild(

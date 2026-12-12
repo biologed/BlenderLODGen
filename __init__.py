@@ -2,7 +2,7 @@ bl_info = {
     "name": "LODGen",
     "description": "Editable LOD lists, per-level budgets and confirmed rebuilding",
     "author": "F1dg3t, biologed",
-    "version": (0, 5, 0),
+    "version": (0, 6, 0),
     "blender": (5, 3, 1),
     "location": "View3D > Sidebar > Create Tab > LODGen",
     "warning": "",
@@ -11,12 +11,14 @@ bl_info = {
 }
 
 import importlib
-from . import budgets, appearance, far, simplify, generation, rebuild, main
+from . import budgets, appearance, far, simplify, bake, materials, generation, rebuild, main
 
 importlib.reload(budgets)
 importlib.reload(appearance)
 importlib.reload(far)
 importlib.reload(simplify)
+importlib.reload(bake)
+importlib.reload(materials)
 importlib.reload(generation)
 importlib.reload(rebuild)
 importlib.reload(main)

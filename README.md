@@ -2,7 +2,7 @@
 
 [![Build extension](https://github.com/biologed/BlenderLODGen/actions/workflows/build.yml/badge.svg)](https://github.com/biologed/BlenderLODGen/actions/workflows/build.yml)
 
-Fork of [F1dg3tXD/LODGen](https://github.com/F1dg3tXD/LODGen), with explicit reduction profiles, protected vertices and single-level rebuilding.
+Fork of [F1dg3tXD/LODGen](https://github.com/F1dg3tXD/LODGen), with explicit reduction profiles, protected vertices, single-level rebuilding and reversible material optimization.
 **Supported/tested Blender version: 5.3.1 only.** CI and downloads are pinned to this current release.
 Older versions, including 4.5, are no longer supported or tested. Future releases need a new validation pass;
 the minimum version in the manifest is not a claim that every newer version is supported.
@@ -11,7 +11,7 @@ the minimum version in the manifest is not a claim that every newer version is s
 Create independent editable LOD snapshots with Blender's Decimate modifier and an optional bend pass for distant levels.
 
 > [!WARNING]
-> Version 0.5.0 targets **static meshes**, not automatic retopology or export.
+> Version 0.6.0 targets **static meshes**, not automatic retopology or export.
 > Creation never overwrites existing sets. A separate rebuild action can replace one derived mesh
 > only after confirmation; Source, LOD0 and other levels are protected.
 > Profiles do not infer wood/metal roles from names and do not guarantee the full silhouette or holes.
@@ -42,6 +42,8 @@ Select source meshes in Object Mode, add them to the list, then create a new LOD
 - Confirmed rebuild of one derived level from the previous LOD, with stale-confirmation checks and rollback.
 - Per-source General / Hard Surface / Thin Parts recipes and explicit binary-weight protection groups.
 - Chart-guided UV/corner-field transfer and automatic protection of flat painted boundaries.
+- Per-level **Materials** choices, estimated draw calls, optional texture resizing and packed Base Color bakes.
+- **Tiled + Tint** can combine compatible wood, brick or fabric shaders while reusing the original repeating image.
 
 ---
 
@@ -70,7 +72,7 @@ The fork refuses registration if LODGen's Scene properties are already present.
 1. In **Object Mode**, select visible static source meshes.
 2. Click **Add Selected Meshes** in **3D View → Sidebar → Create → LODGen**.
 3. Set **Levels (Including LOD0)** and **Default New-Level Ratio**; defaults are `4` and `0.5`.
-4. Select each planned LOD to adjust **Target (%)** and choose where **Far LOD** applies.
+4. Select each planned LOD to adjust **Target (%)**, **Far LOD** and optionally **Materials**.
 5. Click **Create New LOD Sets**.
 6. Select a source entry, then a **Source / LOD0 / LOD1 / …** row to preview/select it in the viewport.
 
@@ -126,8 +128,8 @@ Legacy sets import their saved rebuild ratio/reduction request where available, 
 No old set is automatically rebuilt or adopted by name.
 
 The profile, protection group and transfer settings are **shared by that source entry**.
-The target percentage, **Far LOD** switch and **Bend Error (%)** belong to the selected level.
-Changing any setting only affects the next creation or confirmed single-level rebuild.
+The target percentage, **Far LOD** switch, **Bend Error (%)** and material settings belong to the selected level.
+Changing settings alone never replaces a mesh. Existing levels have separate geometry and material actions.
 
 ### Far LOD · Straighten Bends
 
@@ -244,6 +246,65 @@ In Local View, the shown target is included in that viewport's isolation.
 Triangle labels reflect the editable meshes; modifier-evaluated counts are shown at confirmation.
 Use **Source** to return to the original before editing it.
 
+### Materials and draw calls
+
+Select **LOD1 or higher** in **N → Create → LODGen**. All rows start on **Original**, including in older files.
+For a new set, choose materials before creation. The add-on builds the geometry chain first, then optimizes
+each requested level independently. For an existing set, preview the desired object and click
+**Apply Materials to LOD…**. Check the target name, estimated draw calls and texture settings before confirming.
+This operates on a private copy of that level's **current mesh**, including hand edits. It does not decimate
+or rebuild it from another level. Source and LOD0 have no material action.
+
+| Materials | What it does |
+|---|---|
+| **Original** | Keep the existing bindings. A good starting point for LOD0 and LOD1. |
+| **Merge Identical** | Compact unused slots and combine repeated references or equivalent supported static surfaces. Retains the original shaders and textures. |
+| **Simplify** | Copy the Base Color branch into a simpler Principled material and merge equivalent results. Try this on LOD2. |
+| **Tiled + Tint** | Also factor out shared, directly UV-mapped **Repeat** or **Mirror** images. Sample compatible color multipliers into a new floating-point corner vector. Keep the UVs, tile phase, interpolation and original image density. Other supported branches use Simplify. |
+| **Bake Base Color** | Create a separate packed square Base Color image for each used slot. This simplifies shaders but usually keeps the draw count. |
+| **Texture Atlas** | Bake all used slots into one packed image. Materials with different rendering flags, culling, metallic or roughness stay separate even if they share the atlas. |
+
+**Est. draw calls** counts face-used material slots on this object per pass. The confirmation shows the
+projected change. This is a section estimate, not GPU profiling. Exporter submesh splitting, batching,
+instancing, shadows and additional passes can change actual submissions. On a test pier with 11 slots,
+only four had faces. Merge Identical and Simplify estimated **4 → 3**. Tiled + Tint and Texture Atlas
+both estimated **4 → 2**. In Material Preview, Tiled + Tint preserved much more wood grain than a 1024² atlas.
+This is often a better fit for distant levels with repeating textures. Nonlinear tints are approximated
+between corners, so check gradients on large faces.
+
+**Texture Resolution** ranges from 128 to 2048 px. For Simplify and Tiled + Tint, **Resize Textures** is
+off by default. Leave it off to reuse the original images with runtime mipmaps or texture streaming.
+When enabled, **Max px** caps the longest side without enlarging smaller images. Filtering is in linear
+light; resized copies preserve aspect ratio and are shared within the level. Extra images can increase total
+memory if the game also keeps the originals resident.
+
+For Bake and Atlas, **Size (px)** sets the square output size. The CPU sampler reads the current image
+pixels, including packed data. It evaluates supported Base Color expressions without invoking a renderer,
+adding lighting or changing render settings. Generated images are packed 8-bit sRGB with color clipped to
+the displayable 0–1 range. Each polygon gets a separate projected rectangle, sized in world space with a
+two-pixel margin. Insufficient space or a folded/degenerate projection stops the operation. Small islands
+can lose detail or bleed at lower mip levels. The original UV layers remain intact. If all eight UV maps
+are already used, the shader reads a new **CORNER vector** instead. This vector and the optional tint need
+explicit handling in an export pipeline; they are not automatically game-engine UV or color channels.
+
+**Supported shaders.** Simplify, Tiled + Tint, Bake and Atlas target a single static, opaque Principled BSDF
+connected directly to Material Output. They use the Metallic and Roughness socket defaults and drop other
+detail inputs, including normal and bump maps. Base Color can use constants, UV maps, static flat images
+(Linear or Closest), mesh attributes, vertex colors, Separate XYZ, common color mixes and basic scalar/vector
+math. Unsupported graphs, animated materials, transmission, emission, volume, displacement and object-linked
+overrides are rejected. Baking/resizing requires opaque single-tile images in a supported color space
+(byte sRGB, Linear Rec.709 or Non-Color). Merge Identical leaves unrecognized shaders distinct except for
+repeated references to the same material.
+
+**Restore Original Materials…** restores the original slots, including unused slots and per-face assignments,
+and removes the generated mapping. Do this before changing variants, editing topology or rebuilding this
+level's geometry. Position changes and edits to original UVs are retained. Edited generated shaders, images,
+mapping data or face assignments can prevent restoration; use Undo or keep the edited version. The original
+materials are references, not frozen backups of shader edits. A rebuild of the *next* level reads the
+previous geometry with its original bindings on a temporary copy. It never inherits a lower-resolution bake.
+Confirmation checks the target, material settings, shader parameters and in-memory image pixels. Failure
+discards staged data; cleanup only removes unused owned results. No texture files are written to disk.
+
 ### Rebuild one derived level
 
 1. Select the source entry in the list. The original source may remain hidden while previewing a LOD.
@@ -291,7 +352,7 @@ For this safety stage:
   animation through external modifier dependencies is not preserved or comprehensively diagnosed.
 - Ratios are targets, not a visual-quality guarantee or an exact budget for every topology.
   General may lose unprotected small islands; guarded profiles may keep extra triangles instead.
-- This version does not merge materials, bake textures, create colliders, save `.blend` files or export to a game engine.
+- This version does not create colliders, save `.blend` files or export to a game engine.
 
 ---
 
@@ -303,18 +364,19 @@ Create a `dist/` directory if it does not exist, then use Blender's own extensio
 ```shell
 blender --background --factory-startup --command extension validate .
 blender --background --factory-startup --command extension build --source-dir . --output-dir dist
-blender --background --factory-startup --command extension validate dist/lod_gen-0.5.0.zip
-blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/check_package.py -- dist/lod_gen-0.5.0.zip --register --tests
+blender --background --factory-startup --command extension validate dist/lod_gen-0.6.0.zip
+blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/check_package.py -- dist/lod_gen-0.6.0.zip --register --tests
 ```
 
-Replace `0.5.0` with the version in `blender_manifest.toml` when it changes.
+Replace `0.6.0` with the version in `blender_manifest.toml` when it changes.
 NumPy is provided by the supported Blender distribution; the extension does not download dependencies.
 The `[build].paths` list controls the package contents; add new runtime modules/assets there.
 The installer excludes repository metadata, CI scripts and build output.
 The check imports the built ZIP from a temporary directory and enables/disables twice through
 Blender's native addon loader (including restricted registration and pending-timer cleanup).
 With `--tests`, it also runs synthetic scenes from `tests/`, covering budgets, data preservation,
-ownership, rollback, context guards, list selection, bend limits, UV seams and single-level rebuild behavior,
+ownership, rollback, context guards, list selection, bend limits, UV seams, material restoration,
+tiling, packed image sampling, texture resizing, atlas compatibility and single-level rebuild behavior,
 including native Undo/Redo snapshots.
 It never opens or saves a user `.blend` or preferences.
 
@@ -333,8 +395,8 @@ For a new release, update the version in `blender_manifest.toml` (and the legacy
 in `__init__.py` while it remains), then commit and push those changes before tagging. For example:
 
 ```shell
-git tag v0.5.0
-git push origin v0.5.0
+git tag v0.6.0
+git push origin v0.6.0
 ```
 
 If GitHub has disabled workflows in the fork, enable them in its **Actions** tab first.

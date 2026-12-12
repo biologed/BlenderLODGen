@@ -12,6 +12,7 @@ from . import generation
 from . import rebuild as rebuilding
 from . import simplify
 from . import budgets
+from . import materials
 
 
 _sync_depth = 0
@@ -286,6 +287,18 @@ class LODGenLevel(PropertyGroup):
         name="Bend Error (%)", default=3.5, min=0.01, max=5, precision=2,
         description="Maximum sampled surface deviation of the bend pass, as a percentage of each part's length",
     )
+    material_mode: EnumProperty(
+        name="Materials", items=materials.MODES, default="KEEP",
+        description="For this derived level only. Existing meshes use a separate confirmed material action",
+    )
+    resize_textures: BoolProperty(
+        name="Resize Textures", default=False,
+        description="Cap Base Color images on this level; off reuses originals for mipmapping",
+    )
+    texture_size: EnumProperty(
+        name="Texture Resolution", default="1024",
+        items=[(str(n), str(n), f"{n} pixels: longest side for Resize, square for Bake or Atlas") for n in materials.SIZES],
+    )
 
 
 class LODGenObject(PropertyGroup):
@@ -368,6 +381,13 @@ def _level_budget(entry, row):
         return budgets.Budget(row.remaining_percent / 100, entry.from_lod0).validate()
     except ValueError as error:
         raise generation.GenerationError(str(error)) from error
+
+
+def _material_settings(row):
+    size = int(row.texture_size)
+    if row.material_mode in materials.SIMPLE and not row.resize_textures:
+        size = 0
+    return materials.Settings(row.material_mode, size)
 
 
 def _level_details(entry, row):
@@ -554,6 +574,12 @@ class LODGEN_OT_GenerateLODs(Operator):
                         row.level: row.bend_error_percent / 100 for row in entry.levels if row.level > 0 and row.far_lod
                     } for entry in props.objects if entry.object_ref is not None
                 },
+                materials_by_source={
+                    entry.object_ref: {
+                        row.level: _material_settings(row) for row in entry.levels
+                        if row.level > 0 and row.material_mode != "KEEP"
+                    } for entry in props.objects if entry.object_ref is not None
+                },
             )
         except generation.GenerationError as error:
             self.report({"WARNING"}, str(error))
@@ -733,6 +759,140 @@ class LODGEN_OT_Rebuild(Operator):
         return {"FINISHED"}
 
 
+def _material_request(context):
+    entry = _active_entry(context)
+    row = _active_level(entry)
+    if not row or row.level < 1:
+        raise generation.GenerationError("Select an existing derived LOD")
+    obj = _level_object(entry, row.level)
+    if not _previewing(context, obj):
+        raise generation.GenerationError(f"Show and select LOD{row.level} in the viewport first")
+    settings = materials.Settings() if materials.KEY in obj.data else _material_settings(row)
+    return entry.object_ref, row.level, settings
+
+
+class LODGEN_OT_Materials(Operator):
+    bl_idname = "lodgen.materials"
+    bl_label = "Apply or Restore LOD Materials"
+    bl_description = "Only change this LOD's materials and generated mapping; keep current geometry and original UVs"
+    bl_options = {"UNDO"}
+
+    request_token: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    confirm_change: BoolProperty(default=False, options={"HIDDEN", "SKIP_SAVE"})
+    target_label: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    recipe: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    before: IntProperty(options={"HIDDEN", "SKIP_SAVE"})
+    after: IntProperty(options={"HIDDEN", "SKIP_SAVE"})
+    vector: BoolProperty(options={"HIDDEN", "SKIP_SAVE"})
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "OBJECT" and _active_source(context) is not None
+
+    def invoke(self, context, event):
+        self.request_token = ""
+        self.confirm_change = False
+        try:
+            source, level, settings = _material_request(context)
+            plan = rebuilding.prepare_materials(context, source, level, settings)
+        except generation.GenerationError as error:
+            self.report({"WARNING"}, str(error))
+            return {"CANCELLED"}
+        self.request_token = plan.token
+        self.target_label = plan.target_name
+        self.before, self.after, self.vector = plan.before, plan.after, plan.vector
+        self.recipe = settings.encoded()
+        verb = "Restore" if settings.mode == "KEEP" else "Apply"
+        return context.window_manager.invoke_props_dialog(
+            self, width=455, title=f"{verb} materials on LOD{level}?",
+            confirm_text=f"{verb} on LOD{level}", cancel_default=True,
+        )
+
+    def draw(self, context):
+        layout = self.layout
+        mode, size = json.loads(self.recipe)
+        layout.label(text=self.target_label)
+        layout.label(text=next(label for key, label, _ in materials.MODES if key == mode))
+        layout.label(text=f"Estimated draw calls per pass: {self.before} → {self.after}")
+        if mode == "KEEP":
+            layout.label(text="Restore slots and remove generated mapping on this level.")
+        elif mode in materials.SIMPLE:
+            if mode == "TILED":
+                layout.label(text="Approximate compatible color multipliers at face corners.")
+            label = f"Cap longest side at {size} px." if size else "Reuse original images."
+            layout.label(text=f"Base Color: {label}")
+        elif mode in {"BAKE", "ATLAS"}:
+            count = 1 if mode == "ATLAS" else self.before
+            layout.label(text=f"Packed Base Color: {count} × {size} × {size} px, no lighting.")
+            if self.vector:
+                layout.label(text="8 UV maps in use: coordinates stored as a corner vector.", icon="INFO")
+        if mode in materials.SIMPLE or mode in {"BAKE", "ATLAS"}:
+            layout.label(text="Drop detail maps; use metallic and roughness socket defaults.")
+        layout.label(text="Keep current geometry and original UV maps. No LOD rebuild.")
+
+    def execute(self, context):
+        try:
+            source, level, settings = _material_request(context)
+            warning = rebuilding.update_materials(
+                context, source, level, settings, token=self.request_token,
+                confirmed=self.options.is_invoke or self.confirm_change,
+            )
+        except generation.GenerationError as error:
+            self.report({"WARNING"}, str(error))
+            return {"CANCELLED"}
+        except Exception as error:
+            self.report({"ERROR"}, f"Material operation failed: {error}")
+            return {"CANCELLED"}
+        if warning:
+            self.report({"WARNING"}, warning)
+        else:
+            obj = _level_object(_active_entry(context), level)
+            verb = "Restored" if settings.mode == "KEEP" else "Applied"
+            self.report({"INFO"}, f"{verb} LOD{level} materials · approx. {materials.draw_calls(obj.data)} draws/pass")
+        return {"FINISHED"}
+
+
+def _draw_materials(layout, row, obj, existing, needs_preview):
+    box = layout.box()
+    if obj:
+        calls = materials.draw_calls(obj.data)
+        box.label(text=f"Est. draw calls: {calls} / pass", icon="MATERIAL")
+    if row.level < 1:
+        return
+    applied = obj and materials.KEY in obj.data
+    if applied:
+        data = obj.data[materials.KEY]
+        if hasattr(data, "get"):
+            label = next((name for key, name, _ in materials.MODES if key == data.get("mode")), "Unknown")
+            box.label(text=f"{label} · {data.get('before')} → {calls} draws")
+            if data.get("textures"):
+                cap = "max " if data.get("mode") in materials.SIMPLE else ""
+                box.label(text=f"Packed: {data['textures']} · {cap}{data.get('size')} px")
+            if data.get("vector"):
+                box.label(text="Bake UV: corner vector (8 UVs full)")
+        box.label(text="Restore before rebuilding geometry")
+    else:
+        box.prop(row, "material_mode", text="Materials")
+        if row.material_mode in materials.SIMPLE:
+            if row.material_mode == "TILED":
+                box.label(text="Tiling + corner tint if compatible")
+            box.prop(row, "resize_textures")
+            if row.resize_textures:
+                box.prop(row, "texture_size", text="Max px")
+        elif row.material_mode in {"BAKE", "ATLAS"}:
+            box.prop(row, "texture_size", text="Size (px)")
+            box.label(text="Base Color · packed, no lighting")
+        if not existing and row.material_mode != "KEEP":
+            box.label(text="Applied after geometry creation")
+        if row.material_mode == "KEEP":
+            return
+    if existing:
+        action = box.row()
+        action.enabled = bool(obj and not needs_preview)
+        text = "Restore Original Materials…" if applied else f"Apply Materials to LOD{row.level}…"
+        action.operator("lodgen.materials", text=text, icon="MATERIAL")
+
+
 class LODGEN_PT_MainPanel(Panel):
     bl_label = "LODGen"
     bl_idname = "LODGEN_PT_main"
@@ -814,7 +974,8 @@ class LODGEN_PT_MainPanel(Panel):
                     box.label(text=str(error), icon="ERROR")
                 if root:
                     row = box.row()
-                    row.enabled = bool(previous and target and not needs_preview and selected.remaining_percent > 0)
+                    row.enabled = bool(previous and target and materials.KEY not in target.data
+                                       and not needs_preview and selected.remaining_percent > 0)
                     operator = row.operator("lodgen.rebuild", text=f"Rebuild Selected LOD{level}…", icon="FILE_REFRESH")
                     operator.use_selected = True
                     box.label(text="Only this level · confirm to replace")
@@ -843,6 +1004,9 @@ class LODGEN_PT_MainPanel(Panel):
             else:
                 box.label(text="Source · original object", icon="LOCKED")
                 box.label(text="Creation and rebuild never replace it")
+            if selected:
+                _draw_materials(layout, selected, target or (source if selected.level == -1 else None),
+                                root is not None, needs_preview)
             if selected and selected.level != 0:
                 box = layout.box()
                 box.label(text="Reduction recipe · shared by this source")
@@ -872,6 +1036,7 @@ classes = (
     LODGEN_OT_GenerateLODs,
     LODGEN_OT_Preview,
     LODGEN_OT_Rebuild,
+    LODGEN_OT_Materials,
     LODGEN_PT_MainPanel,
 )
 

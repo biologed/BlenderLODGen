@@ -9,6 +9,7 @@ import bpy
 from . import simplify
 from . import appearance
 from . import budgets
+from . import materials
 
 
 SCHEMA_KEY = "_lodgen_schema"
@@ -105,7 +106,7 @@ def _preflight(context, sources, ratio, count):
         _validate_static_mesh(source)
         if source in unique:
             continue
-        if source.get(SET_KEY):
+        if source.get(SET_KEY) or materials.KEY in source.data:
             raise GenerationError(f"{source.name}: a generated LOD cannot be used as a source")
         if source_sets(context.scene, source):
             raise GenerationError(
@@ -124,6 +125,8 @@ class _Staging:
         self.objects = []
         self.meshes = []
         self.collections = []
+        self.materials = []
+        self.images = []
         self.committed = False
 
     def __enter__(self):
@@ -138,6 +141,12 @@ class _Staging:
             for mesh in reversed(self.meshes):
                 if mesh.users == 0:
                     bpy.data.meshes.remove(mesh)
+            for mat in reversed(self.materials):
+                if mat.users == 0:
+                    bpy.data.materials.remove(mat)
+            for image in reversed(self.images):
+                if image.users == 0:
+                    bpy.data.images.remove(image)
 
     def collection(self, name, parent):
         collection = bpy.data.collections.new(name)
@@ -232,7 +241,7 @@ def _reduce_mesh(
 
 def generate(
     context, sources, ratio=0.5, count=3, *, settings_by_source=None, budgets_by_source=None,
-    far_errors_by_source=None,
+    far_errors_by_source=None, materials_by_source=None,
 ):
     """All-or-nothing creation; sources, context and previous results stay intact."""
     sources = _preflight(context, list(sources), ratio, count)
@@ -243,7 +252,20 @@ def generate(
     }
     schedules = {}
     overrides = {}
+    looks = {}
     for source in sources:
+        variants = (materials_by_source or {}).get(source, {})
+        if not isinstance(variants, dict) or any(type(n) is not int or not 1 <= n < count for n in variants):
+            raise GenerationError("Material settings must refer to a derived level in this set")
+        for level, look in variants.items():
+            if not isinstance(look, materials.Settings):
+                raise GenerationError("Invalid material settings")
+            try:
+                if look.validate().mode != "KEEP":
+                    materials.inspect(source, look)
+                    looks[source, level] = look
+            except materials.MaterialError as error:
+                raise GenerationError(f"{source.name}: {error}") from error
         errors = (far_errors_by_source or {}).get(source, {})
         if not isinstance(errors, dict) or any(type(level) is not int or not 1 <= level < count for level in errors):
             raise GenerationError("Far LOD settings must refer to a derived level in this set")
@@ -330,6 +352,17 @@ def generate(
                     for snapshot in objects[1:]:
                         surface.strip(snapshot.data)
                     surface = None
+            # Finish the geometry chain first. A lower-resolution texture or
+            # merged slot assignment must never propagate into another level.
+            for level, obj in enumerate(objects[1:], 1):
+                look = looks.get((source, level))
+                if look:
+                    try:
+                        obj.active_material_index = materials.apply(
+                            obj.data, obj.matrix_world, look, staging, active=obj.active_material_index,
+                        )
+                    except materials.MaterialError as error:
+                        raise GenerationError(f"{obj.name}: {error}") from error
             root[TRIANGLES_KEY] = counts
             results.append((source, root, objects))
         staging.committed = True

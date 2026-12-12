@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "lod_gen"
-version = "0.5.0"
+version = "0.6.0"
 name = "LODGen"
 tagline = "Editable LOD lists with per-level budgets and safe rebuilding"
 maintainer = "biologed"
@@ -36,6 +36,8 @@ paths = [
   "appearance.py",
   "far.py",
   "simplify.py",
+  "bake.py",
+  "materials.py",
   "generation.py",
   "rebuild.py",
   "main.py",
