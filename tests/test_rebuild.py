@@ -149,6 +149,21 @@ class RebuildTests(SceneTestCase):
         self.assertEqual(before, (source_record(previous), previous.hide_viewport))
         self.assertEqual(len(previous.modifiers), 1)
 
+    def test_subsurf_uv_input_and_settings_still_invalidate_confirmation(self):
+        source, root, levels = self.make_set()
+        previous = levels[1]
+        modifier = previous.modifiers.new("Hand subdivision", "SUBSURF")
+        modifier.levels = 1
+        token = r.prepare(bpy.context, source, 2).token
+        self.assertEqual(token, r.prepare(bpy.context, source, 2).token)
+        previous.data.uv_layers.active.data[0].uv.x += 0.125
+        with self.assertRaisesRegex(g.GenerationError, "stale"):
+            r.rebuild(bpy.context, source, 2, confirmed=True, token=token)
+        token = r.prepare(bpy.context, source, 2).token
+        modifier.uv_smooth = "NONE"
+        with self.assertRaisesRegex(g.GenerationError, "stale"):
+            r.rebuild(bpy.context, source, 2, confirmed=True, token=token)
+
     def test_shared_mesh_is_preserved_for_its_other_user(self):
         source, root, levels = self.make_set()
         old_mesh = levels[2].data

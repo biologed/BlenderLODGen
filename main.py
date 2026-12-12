@@ -25,6 +25,10 @@ class LODGenObject(PropertyGroup):
         name="Bounds Error (%)", default=5.0, min=0.0, max=25.0,
         description="Maximum change of each measured component extent; not a full silhouette guarantee",
     )
+    surface_transfer: BoolProperty(
+        name="Transfer UV / Corner Fields", default=True,
+        description="Reproject UV and numeric corner shader attributes within UV charts, protecting flat color boundaries; not a full material bake",
+    )
 
 
 def _entry_settings(entry):
@@ -32,6 +36,7 @@ def _entry_settings(entry):
         return simplify.Settings()
     return simplify.Settings(
         entry.profile, entry.protected_group, entry.planar_angle, entry.bounds_error_percent / 100,
+        entry.surface_transfer,
     )
 
 
@@ -160,6 +165,11 @@ class LODGEN_OT_GenerateLODs(Operator):
         ]
         if limited:
             self.report({"WARNING"}, f"{len(limited)} level(s) kept extra triangles for protection or minimum mesh size")
+        if any(
+            json.loads(obj[generation.REDUCTION_KEY]).get("appearance_unhandled")
+            for _, _, levels in results for obj in levels[1:]
+        ):
+            self.report({"WARNING"}, "Some shader inputs are not reprojected; inspect the reduction metadata")
         return {"FINISHED"}
 
 
@@ -261,6 +271,8 @@ class LODGEN_OT_Rebuild(Operator):
                 {"WARNING"},
                 f"Requested {result.requested_triangles:,} tri; kept {result.triangles:,}: {result.reason}",
             )
+        if result.appearance_warning:
+            self.report({"WARNING"}, result.appearance_warning)
         if result.cleanup_warning:
             self.report({"WARNING"}, f"Rebuild succeeded, but old-mesh cleanup reported: {result.cleanup_warning}")
         elif result.retained_previous_mesh:
@@ -289,6 +301,7 @@ class LODGEN_PT_MainPanel(Panel):
             box = layout.box()
             box.label(text="Recipe for this source entry")
             box.prop(entry, "profile")
+            box.prop(entry, "surface_transfer")
             if entry.profile == "HARD_SURFACE":
                 box.prop(entry, "planar_angle")
             if entry.profile != "GENERAL":

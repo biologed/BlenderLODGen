@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "lod_gen"
-version = "0.3.0"
+version = "0.3.1"
 name = "LODGen"
 tagline = "Static LOD profiles with protection and confirmed rebuilding"
 maintainer = "biologed"
@@ -32,6 +32,7 @@ license = [
 [build]
 paths = [
   "__init__.py",
+  "appearance.py",
   "simplify.py",
   "generation.py",
   "rebuild.py",

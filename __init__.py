@@ -2,7 +2,7 @@ bl_info = {
     "name": "LODGen",
     "description": "Static LOD profiles, protected vertices and confirmed rebuilding",
     "author": "F1dg3t, biologed",
-    "version": (0, 3, 0),
+    "version": (0, 3, 1),
     "blender": (5, 3, 1),
     "location": "View3D > Sidebar > Create Tab > LODGen",
     "warning": "",
@@ -11,8 +11,9 @@ bl_info = {
 }
 
 import importlib
-from . import simplify, generation, rebuild, main
+from . import appearance, simplify, generation, rebuild, main
 
+importlib.reload(appearance)
 importlib.reload(simplify)
 importlib.reload(generation)
 importlib.reload(rebuild)

@@ -10,6 +10,7 @@ import bpy
 
 from . import generation as g
 from . import simplify
+from . import appearance
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,7 @@ class RebuildResult:
     limited: bool = False
     requested_triangles: int = 0
     reason: str = ""
+    appearance_warning: str = ""
 
 
 def _plain(value):
@@ -54,7 +56,7 @@ def _json(value):
         raise g.GenerationError(f"Cannot safely fingerprint scene data: {error}") from error
 
 
-def _mesh_digest(mesh):
+def _mesh_digest(mesh, *, skip_uv_coordinates=False):
     """Include topology, every attribute, normals, deform weights and materials."""
     digest = hashlib.sha256()
 
@@ -78,8 +80,11 @@ def _mesh_digest(mesh):
     for field in ("loop_start", "loop_total", "material_index"):
         numeric(mesh.polygons, field, "i", 1)
     add([polygon.use_smooth for polygon in mesh.polygons])
+    uv_names = {layer.name for layer in mesh.uv_layers} if skip_uv_coordinates else set()
     for attribute in sorted(mesh.attributes, key=lambda item: item.name):
         add([attribute.name, attribute.domain, attribute.data_type, len(attribute.data)])
+        if attribute.name in uv_names:
+            continue
         if not attribute.data:
             continue
         properties = attribute.data[0].bl_rna.properties
@@ -115,6 +120,14 @@ def _bindings(obj):
     )
 
 
+def _modifier_state(modifier):
+    values = {}
+    for prop in modifier.bl_rna.properties:
+        if not prop.is_readonly and prop.type in {"BOOLEAN", "INT", "FLOAT", "STRING", "ENUM"}:
+            values[prop.identifier] = getattr(modifier, prop.identifier)
+    return {"type": modifier.type, "values": values}
+
+
 def _object_state(obj):
     return {
         "id": obj.as_pointer(),
@@ -128,6 +141,7 @@ def _object_state(obj):
         "parent_inverse": obj.matrix_parent_inverse,
         "bindings": _bindings(obj),
         "collections": sorted(collection.as_pointer() for collection in obj.users_collection),
+        "modifiers": [_modifier_state(modifier) for modifier in obj.modifiers],
     }
 
 
@@ -246,7 +260,19 @@ def prepare(context, source, level, ratio=0.5, *, settings=None):
             raise g.GenerationError("The evaluated previous level is empty")
         if len(mesh.materials) != len(target.material_slots):
             raise g.GenerationError("Evaluated material layout differs from the target bindings")
-        input_digest = _mesh_digest(mesh)
+        # Native Subsurf face-varying UV evaluation can differ by a few ULPs
+        # between identical evaluations. Only for a pure Subsurf stack, bind UVs
+        # to exact editable input + exact modifier settings instead. All base UV
+        # values are already in `before`; geometry and other evaluated fields
+        # remain exact. Mixed stacks keep the stricter complete evaluated hash.
+        subsurf_only = bool(previous.modifiers) and all(
+            modifier.type == "SUBSURF" for modifier in previous.modifiers
+        )
+        input_digest = _mesh_digest(mesh, skip_uv_coordinates=subsurf_only)
+        appearance_schema = [
+            [channel.name, channel.field, channel.width, channel.uv, channel.color]
+            for channel in appearance.channels_for(mesh, previous)
+        ] if settings.surface_transfer else []
         # Validate group weights on evaluated data as well as the editable input.
         try:
             simplify._Guard(mesh, previous, settings)
@@ -256,7 +282,7 @@ def prepare(context, source, level, ratio=0.5, *, settings=None):
     if before != _json(_state(context, source, root, previous, target)):
         raise g.GenerationError("Scene data changed while preparing the rebuild; try again")
     token = hashlib.sha256(
-        before + _json([level, ratio, input_triangles, input_digest, settings.encoded()])
+        before + _json([level, ratio, input_triangles, input_digest, settings.encoded(), appearance_schema])
     ).hexdigest()
     return RebuildPlan(
         token, source.name, target.name, level, ratio,
@@ -358,4 +384,6 @@ def rebuild(context, source, level, ratio=0.5, *, confirmed=False, token="", set
     return RebuildResult(
         target.name, triangles, retained, cleanup_warning,
         report.limited, report.requested_triangles, report.reason,
+        ("Shader inputs kept natively, not reprojected: " + ", ".join(report.appearance_unhandled))
+        if report.appearance_unhandled else "",
     )

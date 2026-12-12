@@ -6,6 +6,7 @@ import math
 import uuid
 
 import numpy as np
+from . import appearance
 
 
 PROFILES = (
@@ -26,9 +27,11 @@ class Settings:
     protected_group: str = ""
     planar_angle: float = math.radians(1)
     bounds_error: float = 0.05
+    surface_transfer: bool = True
 
     def encoded(self):
-        values = {"profile": self.profile, "protected_group": self.protected_group}
+        values = {"profile": self.profile, "protected_group": self.protected_group,
+                  "surface_transfer": self.surface_transfer}
         if self.profile != "GENERAL":
             values["bounds_error"] = float(np.float32(self.bounds_error))
         if self.profile == "HARD_SURFACE":
@@ -48,6 +51,10 @@ class Report:
     planar_applied: bool
     limited: bool
     reason: str
+    appearance_channels: tuple = ()
+    appearance_vertices: int = 0
+    appearance_transferred: bool = False
+    appearance_unhandled: tuple = ()
 
     def encoded(self):
         return json.dumps(asdict(self), sort_keys=True)
@@ -62,6 +69,8 @@ def validate(settings, obj):
         raise ReductionError("Component bounds error must be between 0% and 25%")
     if not isinstance(settings.protected_group, str):
         raise ReductionError("Protection group must be a vertex-group name")
+    if not isinstance(settings.surface_transfer, bool):
+        raise ReductionError("Surface transfer must be enabled or disabled")
     if settings.protected_group:
         group = obj.vertex_groups.get(settings.protected_group)
         if group is None:
@@ -78,6 +87,7 @@ def validate(settings, obj):
         settings.profile, settings.protected_group,
         float(np.float32(min(settings.planar_angle, math.radians(15)))),
         float(np.float32(settings.bounds_error)),
+        settings.surface_transfer,
     )
 
 
@@ -116,7 +126,7 @@ def _positions(mesh):
 
 
 class _Guard:
-    def __init__(self, mesh, template, settings):
+    def __init__(self, mesh, template, settings, *, locked_vertices=()):
         self.settings = settings
         self.positions = _positions(mesh)
         self.parts, self.rendered = _parts(mesh)
@@ -132,6 +142,9 @@ class _Guard:
                     self.anchors[vertex.index + 1] = tuple(vertex.co)
             if not self.anchors:
                 raise ReductionError("The evaluated input has lost the protection group")
+        self.user_anchor_count = len(self.anchors)
+        for index in locked_vertices:
+            self.anchors[index + 1] = tuple(mesh.vertices[index].co)
         self.bounds = {}
         if self.guard_parts:
             for label, indices in enumerate(self.parts, 1):
@@ -219,20 +232,34 @@ class _Guard:
                 mesh.attributes.remove(attribute)
 
 
-def reduce(context, template, input_mesh, collection, staging, ratio, settings, evaluate):
+def reduce(context, template, input_mesh, collection, staging, ratio, settings, evaluate, surface=None):
     """Reduce a private mesh; relax the budget rather than silently break guards."""
     input_count = _triangles(input_mesh)
     requested = max(1, int(input_count * ratio))
-    guard = _Guard(input_mesh, template, settings)
+    own_surface = surface is None
+    try:
+        if surface is None and settings.surface_transfer:
+            surface = appearance.Reference(input_mesh, template)
+    except appearance.TransferError as error:
+        raise ReductionError(str(error)) from error
+    locked = surface.locked_vertices(input_mesh) if surface else []
+    guard = _Guard(input_mesh, template, settings, locked_vertices=locked)
     working_mesh = input_mesh.copy()
     staging.meshes.append(working_mesh)
     working_mesh.use_fake_user = False
     guard.stamp(working_mesh)
+    if surface:
+        surface.stamp(working_mesh)
     working = staging.copy_object(template, working_mesh, collection, "__LODGen_reduce__")
     working.hide_viewport = False
+    auto_group = ""
+    if locked:
+        group = working.vertex_groups.new(name="__LODGen_surface_" + uuid.uuid4().hex)
+        group.add([label - 1 for label in guard.anchors], 1.0, "REPLACE")
+        auto_group = group.name
     planar_applied = False
     reason = ""
-    if settings.profile == "HARD_SURFACE" and settings.planar_angle > 0:
+    if settings.profile == "HARD_SURFACE" and settings.planar_angle > 0 and not locked:
         modifier = working.modifiers.new("LODGen planar pre-pass", "DECIMATE")
         modifier.decimate_type = "DISSOLVE"
         modifier.angle_limit = settings.planar_angle
@@ -254,16 +281,17 @@ def reduce(context, template, input_mesh, collection, staging, ratio, settings, 
     modifier.decimate_type = "COLLAPSE"
     modifier.use_collapse_triangulate = True
     modifier.use_symmetry = False
-    if settings.protected_group:
+    if settings.protected_group or auto_group:
         # Blender skips collapse edges touching zero-influence vertices.
         # Inverting binary weights makes group weight 1 an actual fixed vertex.
-        modifier.vertex_group = settings.protected_group
+        modifier.vertex_group = auto_group or settings.protected_group
         modifier.invert_vertex_group = True
         modifier.vertex_group_factor = 1.0
     base_count = _triangles(working_mesh)
     trial_ratio = min(1.0, requested / max(1, base_count))
     attempts = 0
     accepted = None
+    transferred = False
     for _ in range(4):
         attempts += 1
         modifier.ratio = trial_ratio
@@ -271,25 +299,40 @@ def reduce(context, template, input_mesh, collection, staging, ratio, settings, 
         count = _triangles(candidate)
         failure = guard.check(candidate)
         if 0 < count <= input_count and not failure:
+            try:
+                transferred = surface.transfer(candidate) if surface else False
+            except appearance.TransferError as error:
+                failure = str(error)
+        if 0 < count <= input_count and not failure:
             accepted = candidate
             break
         reason = failure or "invalid triangle count"
         staging.discard_mesh(candidate)
         trial_ratio = (trial_ratio + 1.0) * 0.5
+    if accepted is not None and auto_group:
+        clean = staging.copy_object(working, accepted, collection, "__LODGen_surface_clean__")
+        clean.vertex_groups.remove(clean.vertex_groups[auto_group])
+        staging.discard_object(clean)
     staging.discard_temporary(working, working_mesh)
     if accepted is None:
         accepted = input_mesh.copy()
         staging.meshes.append(accepted)
         accepted.use_fake_user = False
         planar_applied = False
+        transferred = False
         reason = "kept full input: " + reason
     guard.strip(accepted)
+    if surface and own_surface:
+        surface.strip(accepted)
     actual = _triangles(accepted)
     limited = actual > requested
     if not limited and not reason.startswith("planar pre-pass skipped"):
         reason = ""
     return accepted, Report(
-        settings.profile, input_count, requested, actual, len(guard.anchors),
+        settings.profile, input_count, requested, actual, guard.user_anchor_count,
         len(guard.parts) if guard.guard_parts else 0, attempts, planar_applied,
         limited, reason if reason else ("protected topology or Blender's minimum mesh size" if limited else ""),
+        tuple(channel.name for channel in surface.channels) if surface else (),
+        len(locked), transferred,
+        surface.unhandled if surface else (),
     )

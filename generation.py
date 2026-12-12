@@ -6,6 +6,7 @@ from array import array
 
 import bpy
 from . import simplify
+from . import appearance
 
 
 SCHEMA_KEY = "_lodgen_schema"
@@ -162,6 +163,10 @@ class _Staging:
         self.meshes.remove(mesh)
         bpy.data.meshes.remove(mesh)
 
+    def discard_object(self, obj):
+        self.objects.remove(obj)
+        bpy.data.objects.remove(obj, do_unlink=True)
+
 
 def _evaluated_mesh(context, obj, staging):
     context.view_layer.update()
@@ -196,10 +201,10 @@ def _validate_settings(settings, obj):
         raise GenerationError(str(error)) from error
 
 
-def _reduce_mesh(context, template, input_mesh, collection, staging, ratio, settings):
+def _reduce_mesh(context, template, input_mesh, collection, staging, ratio, settings, surface=None):
     try:
         return simplify.reduce(
-            context, template, input_mesh, collection, staging, ratio, settings, _evaluated_mesh
+            context, template, input_mesh, collection, staging, ratio, settings, _evaluated_mesh, surface
         )
     except simplify.ReductionError as error:
         raise GenerationError(str(error)) from error
@@ -226,13 +231,19 @@ def generate(context, sources, ratio=0.5, count=3, *, settings_by_source=None):
             objects = []
             counts = []
             previous_mesh = None
+            surface = None
             for level in range(count):
                 report = None
                 if level == 0:
                     mesh = _evaluated_mesh(context, source, staging)
                 else:
+                    if level == 1 and recipes[source].surface_transfer:
+                        try:
+                            surface = appearance.Reference(previous_mesh, source)
+                        except appearance.TransferError as error:
+                            raise GenerationError(str(error)) from error
                     mesh, report = _reduce_mesh(
-                        context, source, previous_mesh, root, staging, ratio, recipes[source]
+                        context, source, previous_mesh, root, staging, ratio, recipes[source], surface
                     )
                 triangles = triangle_count(mesh)
                 if triangles == 0:
@@ -258,6 +269,9 @@ def generate(context, sources, ratio=0.5, count=3, *, settings_by_source=None):
                 objects.append(obj)
                 counts.append(triangles)
                 previous_mesh = mesh
+            if surface:
+                for obj in objects[1:]:
+                    surface.strip(obj.data)
             root[TRIANGLES_KEY] = counts
             results.append((source, root, objects))
         staging.committed = True

@@ -11,7 +11,7 @@ the minimum version in the manifest is not a claim that every newer version is s
 Create independent editable LOD snapshots using Blender's built-in Decimate modifier.
 
 > [!WARNING]
-> Version 0.3.0 targets **static meshes**, not automatic retopology or export.
+> Version 0.3.1 targets **static meshes**, not automatic retopology or export.
 > Creation never overwrites existing sets. A separate rebuild action can replace one derived mesh
 > only after confirmation; Source, LOD0 and other levels are protected.
 > Profiles do not infer wood/metal roles from names and do not guarantee the full silhouette or holes.
@@ -39,6 +39,7 @@ Select source meshes in Object Mode, add them to the list, then create a new LOD
 - Explicit Source/LOD viewport preview in **N → Create → LODGen**.
 - Confirmed rebuild of one derived level from the previous LOD, with stale-confirmation checks and rollback.
 - Per-source General / Hard Surface / Thin Parts recipes and explicit binary-weight protection groups.
+- Chart-guided UV/corner-field transfer and automatic protection of flat painted boundaries.
 
 ---
 
@@ -107,6 +108,30 @@ A **limited** warning means the requested ratio was not achieved. Actual triangl
 reports are saved on each owned LOD Object (`_lodgen_recipe`, `_lodgen_reduction`).
 Temporary identity attributes are removed before handoff; Source and LOD0 geometry remain unchanged.
 
+### Texture phase and corner shader fields
+
+**Transfer UV / Corner Fields** is enabled by default for new operations. Native Collapse carries UV/color
+layers, but carrying a layer does not keep its pattern stationary: interpolation can move wood grain
+or a painted band when vertices disappear. The transfer uses numeric CORNER fields reached from the
+active material outputs (UV maps, color attributes and named float/vector corner attributes).
+It also protects material/open boundaries and paint-value/gradient breaks within a flat surface when
+color fields are used. These automatic locks are private; no groups are painted onto the source.
+
+Private face provenance keeps transfer inside the original material/UV chart, rather than taking UVs
+from the nearest adjacent board side. Unchanged original corners retain their exact field values.
+Creation references the fixed LOD0 snapshot across the chain; a confirmed rebuild instead references
+its current previous level, including that level's hand edits. Source/LOD0 are not rewrapped, clamped,
+recolored or changed. Unused legacy UV maps/attributes are retained natively, not silently deleted.
+The planar pre-pass is skipped when automatic painted-boundary locks are needed.
+
+This reduces texture popping; it is **not a material bake or an exact visual-match guarantee**.
+POINT/FACE shader attributes and per-object Random/Generated coordinates are not frozen by this transfer.
+Detected unsupported inputs are reported in `_lodgen_reduction.appearance_unhandled`.
+Review textured close-ups and switching at the intended distance; a solid/wireframe check is insufficient.
+Disabling transfer changes only the next creation/confirmed rebuild, not existing meshes.
+Protection can make a farther level identical to its input; a repeated triangle count is reported honestly,
+not presented as further optimization.
+
 Creation leaves source geometry, materials, transforms, selection and visibility unchanged.
 Snapshots are grouped under `LODGen — <source name>` and initially hidden in every view layer.
 They are disabled for rendering: the original keeps its previous render visibility.
@@ -170,11 +195,11 @@ Create a `dist/` directory if it does not exist, then use Blender's own extensio
 ```shell
 blender --background --factory-startup --command extension validate .
 blender --background --factory-startup --command extension build --source-dir . --output-dir dist
-blender --background --factory-startup --command extension validate dist/lod_gen-0.3.0.zip
-blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/check_package.py -- dist/lod_gen-0.3.0.zip --register --tests
+blender --background --factory-startup --command extension validate dist/lod_gen-0.3.1.zip
+blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/check_package.py -- dist/lod_gen-0.3.1.zip --register --tests
 ```
 
-Replace `0.3.0` with the version in `blender_manifest.toml` when it changes.
+Replace `0.3.1` with the version in `blender_manifest.toml` when it changes.
 NumPy is provided by the supported Blender distribution; the extension does not download dependencies.
 The `[build].paths` list controls the package contents; add new runtime modules/assets there.
 The installer excludes repository metadata, CI scripts and build output.
@@ -198,13 +223,17 @@ For a new release, update the version in `blender_manifest.toml` (and the legacy
 in `__init__.py` while it remains), then commit and push those changes before tagging. For example:
 
 ```shell
-git tag v0.3.1
-git push origin v0.3.1
+git tag v0.3.2
+git push origin v0.3.2
 ```
 
 If GitHub has disabled workflows in the fork, enable them in its **Actions** tab first.
 These checks cover packaging, registration and synthetic generation/rebuild behavior, not real-asset visual quality,
 the interactive confirmation dialog or export compatibility.
+For pure Subsurf input stacks, evaluated UV coordinates can vary slightly between identical native
+evaluations. Rebuild confirmation binds those UVs to the exact editable UV data and exact modifier
+settings instead; evaluated geometry and other channels remain hashed. Mixed stacks keep the complete
+evaluated-data hash.
 When updating the supported Blender release, update the version/checksum in the workflow, manifest minimum
 and legacy `bl_info` metadata together, and run the complete synthetic suite before claiming support.
 
