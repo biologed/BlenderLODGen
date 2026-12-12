@@ -147,37 +147,54 @@ def _uv_scales(mesh, names):
     for name in names:
         uv = appearance._array(mesh.attributes[name].data, "vector", 2)[loops]
         delta = uv[:, 1:] - uv[:, :1]
+        if not np.isfinite(delta).all():
+            yield None
+            return
         scales = np.linalg.svd(inverse @ delta, compute_uv=False)
         yield np.sign(np.linalg.det(delta)), scales
 
 
-def _bad_triangles(mesh, candidate, origins, channels):
+def _bad_triangles(mesh, candidate, origins, names, *, check_scale=True):
     """Check against the actual parent side, not a nearby opposite side of a thin part."""
     faces = appearance._array(candidate.loop_triangles, "polygon_index", 1, np.int32).ravel()
     parents = origins[faces]
     original = appearance._array(mesh.polygons, "normal", 3)[parents]
     normals = appearance._array(candidate.loop_triangles, "normal", 3)
     bad = ~(np.einsum("ij,ij->i", original, normals) >= 0.7)
-    names = [channel.name for channel in channels if channel.uv]
     if names:
+        if any(name not in candidate.attributes for name in names):
+            return np.ones_like(bad)
         source = appearance._array(mesh.loop_triangles, "polygon_index", 1, np.int32).ravel()
         # A polygon can have more than one triangle. Compare the output
         # against the range on its parent, including deliberately mirrored UVs.
         for before, after in zip(_uv_scales(mesh, names), _uv_scales(candidate, names)):
+            if before is None or after is None:
+                return np.ones_like(bad)
             sign, scale = before
             new_sign, new_scale = after
             lower = np.full((len(mesh.polygons), 2), np.inf)
-            upper = np.zeros_like(lower)
             np.minimum.at(lower, source, scale)
-            np.maximum.at(upper, source, scale)
             winding = np.zeros(len(mesh.polygons))
             np.add.at(winding, source, sign)
             bad |= (winding[parents] * new_sign <= 0) & (lower[parents, 1] > 1e-10)
+            if not check_scale:
+                continue
+            upper = np.zeros_like(lower)
+            np.maximum.at(upper, source, scale)
             bad |= np.any(
                 (new_scale * _MAX_UV_SCALE_CHANGE + 1e-10 < lower[parents])
                 | (new_scale > upper[parents] * _MAX_UV_SCALE_CHANGE + 1e-10), axis=1,
             )
     return bad
+
+
+def _bad_sides(mesh, candidate, origins, guard, surface):
+    if guard.settings.outer_shell and surface is None:
+        # A chord can span faces with different native texel densities.
+        # Even with reprojection off, never feed a folded UV side to the shell.
+        return _bad_triangles(mesh, candidate, origins, mesh.uv_layers.keys(), check_scale=False)
+    names = [ch.name for ch in surface.channels if ch.uv] if surface else []
+    return _bad_triangles(mesh, candidate, origins, names)
 
 
 def check_collapse(mesh, candidate, guard, surface):
@@ -188,7 +205,7 @@ def check_collapse(mesh, candidate, guard, surface):
     origins = appearance._array(layer.data, "value", 1, np.int32).ravel()
     if np.any(origins < 0) or np.any(origins >= len(mesh.polygons)):
         return "Far LOD face provenance became invalid"
-    bad = _bad_triangles(mesh, candidate, origins, surface.channels if surface else ())
+    bad = _bad_sides(mesh, candidate, origins, guard, surface)
     if np.any(bad):
         labels = appearance._array(candidate.attributes[guard.component_tag].data, "value", 1, np.int32).ravel()
         triangles = appearance._array(candidate.loop_triangles, "vertices", 3, np.int32)
@@ -293,7 +310,7 @@ def straighten(mesh, template, guard, surface, staging):
                 staging.discard_mesh(candidate)
                 break
         changed, failed = _measure(before, _triangles(candidate, tag, transform), spans)
-        bad = _bad_triangles(mesh, candidate, origins, surface.channels if surface else ())
+        bad = _bad_sides(mesh, candidate, origins, guard, surface)
         if np.any(bad):
             ids = appearance._array(candidate.attributes[tag].data, "value", 1, np.int32).ravel()
             triangles = appearance._array(candidate.loop_triangles, "vertices", 3, np.int32)

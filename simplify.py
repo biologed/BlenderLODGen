@@ -1,12 +1,12 @@
 """Explicit reduction recipes and measured guards, operating on private copies."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import json
 import math
 import uuid
 
 import numpy as np
-from . import appearance, far
+from . import appearance, far, shell
 
 
 PROFILES = (
@@ -30,13 +30,16 @@ class Settings:
     bounds_error: float = 0.05
     surface_transfer: bool = True
     far_error: float = 0.0
+    outer_shell: bool = False
 
     def encoded(self):
         values = {"profile": self.profile, "protected_group": self.protected_group,
                   "surface_transfer": self.surface_transfer}
         if self.far_error:
             values["far_error"] = float(np.float32(self.far_error))
-        if self.profile != "GENERAL" or self.far_error:
+        if self.outer_shell:
+            values["outer_shell"] = True
+        if self.profile != "GENERAL" or self.far_error or self.outer_shell:
             values["bounds_error"] = float(np.float32(self.bounds_error))
         if self.profile == "HARD_SURFACE":
             values["planar_angle"] = float(np.float32(self.planar_angle))
@@ -61,6 +64,9 @@ class Report:
     appearance_unhandled: tuple = ()
     straightened_parts: int = 0
     bend_triangles_saved: int = 0
+    shell_triangles_saved: int = 0
+    shell_coverage_loss: float | None = None
+    shell_skipped: bool = False
 
     def encoded(self):
         return json.dumps(asdict(self), sort_keys=True)
@@ -82,6 +88,8 @@ def validate(settings, obj):
         raise ReductionError("Protection group must be a vertex-group name")
     if not isinstance(settings.surface_transfer, bool):
         raise ReductionError("Surface transfer must be enabled or disabled")
+    if not isinstance(settings.outer_shell, bool):
+        raise ReductionError("Outer Shell must be enabled or disabled")
     if settings.protected_group:
         group = obj.vertex_groups.get(settings.protected_group)
         if group is None:
@@ -98,7 +106,7 @@ def validate(settings, obj):
         settings.profile, settings.protected_group,
         float(np.float32(min(settings.planar_angle, math.radians(15)))),
         float(np.float32(settings.bounds_error)),
-        settings.surface_transfer, float(np.float32(settings.far_error)),
+        settings.surface_transfer, float(np.float32(settings.far_error)), settings.outer_shell,
     )
 
 
@@ -196,7 +204,7 @@ class _Guard:
         self.settings = settings
         self.positions = _positions(mesh)
         self.parts, self.rendered = _parts(mesh)
-        self.guard_parts = settings.profile != "GENERAL" or bool(settings.far_error)
+        self.guard_parts = settings.profile != "GENERAL" or bool(settings.far_error) or settings.outer_shell
         self.anchors = {}
         if settings.protected_group:
             index = template.vertex_groups[settings.protected_group].index
@@ -422,6 +430,28 @@ def reduce(
                 side = shape.attributes.new(name="__lodgen_side_" + uuid.uuid4().hex, type="INT", domain="FACE")
                 side.data.foreach_set("value", list(range(len(shape.polygons))))
                 guard.side_tag = side.name
+    exterior = None
+    try_shell = settings.outer_shell and requested < input_count
+    if try_shell:
+        result = shell.trim(working_mesh, template, guard, surface, staging, requested)
+        if result is not None:
+            exterior, loss, weld_transfer = result
+            guard.finish(exterior)
+            if surface and own_surface:
+                surface.strip(exterior)
+            count = _triangles(exterior)
+            shell_report = Report(
+                settings.profile, input_count, requested, count, guard.user_anchor_count,
+                len(guard.parts), 0, False, count > requested,
+                "Exterior coverage or fixed topology limited reduction" if count > requested else "",
+                tuple(channel.name for channel in surface.channels) if surface else (),
+                len(locked), weld_transfer or bool(straightened and surface and any(ch.uv for ch in surface.channels)),
+                surface.unhandled if surface else (), straightened, saved,
+                shell_triangles_saved=input_count - saved - count, shell_coverage_loss=loss,
+            )
+            if count <= requested:
+                staging.discard_mesh(working_mesh)
+                return exterior, shell_report
     working = staging.copy_object(template, working_mesh, collection, "__LODGen_reduce__")
     working.hide_viewport = False
     planar_applied = False
@@ -553,6 +583,13 @@ def reduce(
     if surface and own_surface:
         surface.strip(accepted)
     actual = _triangles(accepted)
+    if exterior is not None:
+        # A partial shell should never prevent a better guarded Collapse on
+        # e.g. a dense smooth object with just a few hidden faces.
+        if shell_report.actual_triangles < actual:
+            staging.discard_mesh(accepted)
+            return exterior, replace(shell_report, attempts=attempts)
+        staging.discard_mesh(exterior)
     limited = actual > requested
     if not limited and not reason.startswith("planar pre-pass skipped"):
         reason = ""
@@ -562,5 +599,5 @@ def reduce(
         limited, reason if reason else ("protected topology or Blender's minimum mesh size" if limited else ""),
         tuple(channel.name for channel in surface.channels) if surface else (),
         len(locked), transferred,
-        surface.unhandled if surface else (), straightened, saved,
+        surface.unhandled if surface else (), straightened, saved, shell_skipped=try_shell,
     )

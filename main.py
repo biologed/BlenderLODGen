@@ -81,16 +81,18 @@ def _saved_budget(obj, default):
     return default
 
 
-def _saved_far_error(obj):
+def _saved_far_settings(obj):
     if obj is not None:
         try:
             recipe = json.loads(obj.get(generation.RECIPE_KEY, "{}"))
-            error = recipe.get("far_error") if isinstance(recipe, dict) else None
-            if type(error) in (float, int) and 0 < error <= 0.05 + 1e-8:
-                return error
+            if isinstance(recipe, dict):
+                error = recipe.get("far_error")
+                if type(error) not in (float, int) or not 0 < error <= 0.05 + 1e-8:
+                    error = 0
+                return error, recipe.get("outer_shell") is True
         except (ValueError, TypeError):
             pass
-    return 0
+    return 0, False
 
 
 def _sync_levels(entry, *, reset=False):
@@ -121,7 +123,7 @@ def _sync_levels(entry, *, reset=False):
             if root is None:
                 row.far_lod = row.level == 3
             else:
-                error = _saved_far_error(_level_object(entry, row.level))
+                error, row.outer_shell = _saved_far_settings(_level_object(entry, row.level))
                 if error:
                     row.far_lod = True
                     row.bend_error_percent = error * 100
@@ -288,6 +290,10 @@ class LODGenLevel(PropertyGroup):
         name="Bend Error (%)", default=3.5, min=0.01, max=5, precision=2,
         description="Maximum sampled surface deviation of the bend pass, as a percentage of each part's length",
     )
+    outer_shell: BoolProperty(
+        name="Far LOD · Outer Shell", default=False,
+        description="Experimental: remove low-visibility surfaces and tiny bevels on opaque props viewed from outside. Can leave open backs and change thickness",
+    )
     material_mode: EnumProperty(
         name="Materials", items=materials.MODES, default="KEEP",
         description="For this derived level only. Existing meshes use a separate confirmed material action",
@@ -341,6 +347,7 @@ def _entry_settings(entry, level=None):
     return simplify.Settings(
         entry.profile, entry.protected_group, entry.planar_angle, entry.bounds_error_percent / 100,
         entry.surface_transfer, row.bend_error_percent / 100 if row and row.far_lod else 0,
+        bool(row and row.outer_shell),
     )
 
 
@@ -464,7 +471,7 @@ class LODGEN_UL_LevelList(UIList):
                   active_data, active_propname, index):
         obj = _level_object(data, item.level)
         name = "Source" if item.level == -1 else f"LOD{item.level}"
-        if item.level > 0 and item.far_lod:
+        if item.level > 0 and (item.far_lod or item.outer_shell):
             name += " · Far"
         row = layout.row()
         row.label(text=name, icon="LOCKED" if item.level < 1 else "MESH_DATA")
@@ -574,6 +581,10 @@ class LODGEN_OT_GenerateLODs(Operator):
                     entry.object_ref: {
                         row.level: row.bend_error_percent / 100 for row in entry.levels if row.level > 0 and row.far_lod
                     } for entry in props.objects if entry.object_ref is not None
+                },
+                shells_by_source={
+                    entry.object_ref: {row.level: True for row in entry.levels if row.level > 0 and row.outer_shell}
+                    for entry in props.objects if entry.object_ref is not None
                 },
                 materials_by_source={
                     entry.object_ref: {
@@ -793,6 +804,8 @@ class LODGEN_OT_Rebuild(Operator):
         if recipe.get("far_error") and self.requested_triangles < self.input_triangles and not self.all_fixed:
             layout.label(text=f"Far LOD: bend pass up to {recipe['far_error']:.2%} of part length")
             layout.label(text="Straightening can finish below the requested target.")
+        if recipe.get("outer_shell") and self.requested_triangles < self.input_triangles and not self.all_fixed:
+            layout.label(text="Experimental Outer Shell: can open backs and remove thickness.")
         if recipe.get("protected_group"):
             layout.label(text=f"Fixed vertices: {recipe['protected_group']}")
         basis = "LOD0" if self.from_lod0 else f"LOD{self.level - 1}"
@@ -1037,6 +1050,10 @@ class LODGEN_PT_MainPanel(Panel):
                 if selected.far_lod:
                     box.prop(selected, "bend_error_percent")
                     box.label(text="Of part length · may go below target")
+                box.prop(selected, "outer_shell")
+                if selected.outer_shell:
+                    box.label(text="Experimental · opaque exteriors only")
+                    box.label(text="Can leave open backs")
                 basis = "LOD0" if entry.from_lod0 else f"LOD{level - 1}"
                 box.label(text=f"Budget basis: {basis}")
                 previous = _level_object(entry, level - 1)
@@ -1075,6 +1092,13 @@ class LODGEN_PT_MainPanel(Panel):
                     box.label(text=f"Last result: {report['actual_triangles']:,} tri")
                     if type(report.get("bend_triangles_saved")) is int and report["bend_triangles_saved"]:
                         box.label(text=f"Bend pass: −{report['bend_triangles_saved']:,} tri")
+                    if type(report.get("shell_triangles_saved")) is int and report["shell_triangles_saved"]:
+                        box.label(text=f"Outer Shell: −{report['shell_triangles_saved']:,} tri")
+                        loss = report.get("shell_coverage_loss")
+                        if type(loss) in (float, int):
+                            box.label(text=f"Sampled coverage loss: {loss:.2%}")
+                    elif report.get("shell_skipped"):
+                        box.label(text="Outer Shell skipped · regular pass")
                     if report.get("input_triangles") == report["actual_triangles"]:
                         box.label(text="No reduction on last build", icon="INFO")
                     if report.get("limited"):
@@ -1101,7 +1125,7 @@ class LODGEN_PT_MainPanel(Panel):
                 box.prop(entry, "surface_transfer")
                 if entry.profile == "HARD_SURFACE":
                     box.prop(entry, "planar_angle")
-                if entry.profile != "GENERAL" or selected.far_lod:
+                if entry.profile != "GENERAL" or selected.far_lod or selected.outer_shell:
                     box.prop(entry, "bounds_error_percent")
                 previous = _level_object(entry, selected.level - 1) if selected.level > 0 else None
                 box.prop_search(entry, "protected_group", previous or source, "vertex_groups")

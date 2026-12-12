@@ -8,10 +8,10 @@ Older versions, including 4.5, are no longer supported or tested. Future release
 the minimum version in the manifest is not a claim that every newer version is supported.
 
 **LODGen** is a Blender addon designed to simplify Level of Detail (LOD) creation for game assets.
-Create independent editable LOD snapshots with Blender's Decimate modifier and an optional bend pass for distant levels.
+Create independent editable LOD snapshots with Blender's Decimate modifier and optional passes for distant levels.
 
 > [!WARNING]
-> Version 0.7.0 targets **static meshes**, not automatic retopology or export.
+> Version 0.8.0 targets **static meshes**, not automatic retopology or export.
 > Creation never overwrites existing sets. Rebuilding or deleting a derived level requires confirmation.
 > Source and LOD0 are protected.
 > Profiles do not infer wood/metal roles from names and do not guarantee the full silhouette or holes.
@@ -34,6 +34,7 @@ Select source meshes in Object Mode, add them to the list, then create a new LOD
 - **LOD Count** slider from 1 to 8, including LOD0. New sets default to **LOD0–LOD2**.
 - Delete one previewed LOD1+ and renumber later levels without rebuilding them. Supports Undo/Redo.
 - **Far LOD · Straighten Bends** removes shallow curvature from long parts. Enabled on LOD3 if planned.
+- **Far LOD · Outer Shell** (experimental, off by default) trims low-visibility surfaces of distant opaque props.
 - Separate editable meshes, preserving object transforms, parenting, material overrides and data layers.
 - LOD0 uses the viewport-evaluated mesh at the current frame, not render-only modifier settings.
   Source modifiers and source geometry are not applied or edited.
@@ -148,7 +149,7 @@ Legacy sets import their saved rebuild ratio/reduction request where available, 
 No old set is automatically rebuilt or adopted by name.
 
 The profile, protection group and transfer settings are **shared by that source entry**.
-The target percentage, **Far LOD** switch, **Bend Error (%)** and material settings belong to the selected level.
+The target percentage, both **Far LOD** switches, **Bend Error (%)** and material settings belong to the selected level.
 Changing settings alone never replaces a mesh. Existing levels have separate geometry and material actions.
 
 ### Far LOD · Straighten Bends
@@ -182,6 +183,47 @@ It does not delete entire small parts. A fully protected input stays an exact co
 For example, one test rebuild of a 13,231-triangle pier structure removed 5,906 triangles by straightening
 and 710 more by Collapse, leaving **6,615 triangles** and all 422 connected parts. One curved plank went
 from 28 to 12 triangles. Check the result in Material Preview at the intended viewing distance.
+
+### Far LOD · Outer Shell (experimental)
+
+For an opaque prop viewed from the outside, select the distant level and enable **Far LOD · Outer Shell**.
+It works independently or after **Straighten Bends**. Use **Target (%)** as usual: with **Relative Budget**
+on, **43%** of a 1,628-triangle LOD2 requests 700 triangles. With a different input, use
+`100 × desired triangles / input triangles`. Preview the level and confirm **Rebuild Selected LOD…**
+to replace that one mesh, or enable the switch on a planned level before creating the set.
+New plans and older files default to off. The Python creation API accepts `shells_by_source={obj: {3: True}}`;
+for a single rebuild pass `simplify.Settings(outer_shell=True)` to both preparation and confirmation.
+
+The pass estimates what matters when the object is about **64 pixels across**. It uses transformed geometry,
+not part names, object axes, a particular vertex group or a fixed triangle count.
+
+- Very short interior edges can snap to existing endpoints. The weld checks fixed positions, part bounds,
+  face orientation and UV winding/scale. With transfer off, the optional bend pass also checks native UV
+  winding before handing the result to Outer Shell. Cuts retain the remaining faces' corner data.
+- Rays from 32 directions estimate exposure and projected area. A narrow surface covering a gap costs more
+  to remove than one backed by another surface. Cuts remove whole connected patches, keeping a principal
+  patch per part and material. A cut that splits a part or pinches its boundary is rolled back locally.
+- Removing backs can **open a solid or remove thickness**. For this cut only, sampled exterior coverage
+  replaces the solid PCA bounds test. The pass still checks part identities and fixed vertices. It tests
+  26 independent views at twice the sampling resolution, counting misses, newly exposed backs and deep
+  recesses. It rejects a 3×3 block of lost samples, more than 1/64 loss in any one view or more than 1/128
+  overall. The panel reports this sampled loss relative to the shell input, after any bend pass.
+- If the shell misses the target, the regular guarded reduction also gets a chance from the same input.
+  The smaller checked result wins. A skipped shell uses regular reduction. Examples include custom normals,
+  unsupported or transparent shaders, inconsistent winding and inputs over 50,000 triangles at this step.
+  Use unassigned slots or static, opaque, non-emissive Principled materials with a direct surface output.
+
+**Example:** the regular bend/Collapse rebuild stopped at **1,180** triangles. Outer Shell reached **700**
+from the same manually adjusted 1,628-triangle LOD2, keeping all 36 parts and 120 fixed positions.
+The test used **Hard Surface**, an existing contact protection group, **Transfer UV / Corner Fields** off,
+and both Far switches on LOD3 with **Bend Error 3.5%**. Generating all levels from the full mesh instead
+with relative targets **58% → 50% → 43%** gave **5,616 → 3,256 → 1,628 → 717–743** across 12 variants.
+
+Topology, authored Sharp marks and automatic paint locks can change the result. Keep critical contacts
+protected during earlier levels: an exterior cut cannot recover a detail already lost on LOD2. Inspect
+the intended viewing angles: sampling can miss narrow openings, and it does not test textures, shadows
+or views from inside the model. Leave this option off for meshes that must remain watertight or be seen
+from inside.
 
 ### Profiles and protected vertices
 
@@ -250,8 +292,8 @@ color fields are used. These automatic locks are private; no groups are painted 
 
 Private face provenance keeps transfer inside the original material/UV chart, rather than taking UVs
 from the nearest adjacent board side. Unchanged original corners retain their exact field values.
-Creation references the fixed LOD0 snapshot until a successful bend pass. A straightened side can span
-several tiled charts, so its checked result becomes the reference for further reduction.
+Creation references the fixed LOD0 snapshot until a successful bend or shell pass. Straightened sides can span
+several tiled charts and shell cuts create new boundaries, so the checked result becomes the next reference.
 A confirmed rebuild starts from the current previous level, including that level's hand edits.
 Source/LOD0 are not rewrapped, clamped,
 recolored or changed. Unused legacy UV maps/attributes are retained natively, not silently deleted.
@@ -391,11 +433,11 @@ Create a `dist/` directory if it does not exist, then use Blender's own extensio
 ```shell
 blender --background --factory-startup --command extension validate .
 blender --background --factory-startup --command extension build --source-dir . --output-dir dist
-blender --background --factory-startup --command extension validate dist/lod_gen-0.7.0.zip
-blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/check_package.py -- dist/lod_gen-0.7.0.zip --register --tests
+blender --background --factory-startup --command extension validate dist/lod_gen-0.8.0.zip
+blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/check_package.py -- dist/lod_gen-0.8.0.zip --register --tests
 ```
 
-Replace `0.7.0` with the version in `blender_manifest.toml` when it changes.
+Replace `0.8.0` with the version in `blender_manifest.toml` when it changes.
 NumPy is provided by the supported Blender distribution; the extension does not download dependencies.
 The `[build].paths` list controls the package contents; add new runtime modules/assets there.
 The installer excludes repository metadata, CI scripts and build output.
@@ -403,7 +445,7 @@ The check imports the built ZIP from a temporary directory and enables/disables 
 Blender's native addon loader (including restricted registration and pending-timer cleanup).
 With `--tests`, it also runs synthetic scenes from `tests/`, covering level counts, deletion, renumbering,
 budgets, data preservation,
-ownership, rollback, context guards, list selection, bend limits, Sharp boundaries, UV seams, material restoration,
+ownership, rollback, context guards, list selection, bend limits, shell coverage, Sharp boundaries, UV seams, material restoration,
 tiling, packed image sampling, texture resizing, atlas compatibility and single-level rebuild behavior,
 including native Undo/Redo snapshots.
 It never opens or saves a user `.blend` or preferences.
@@ -423,8 +465,8 @@ For a new release, update the version in `blender_manifest.toml` (and the legacy
 in `__init__.py` while it remains), then commit and push those changes before tagging. For example:
 
 ```shell
-git tag v0.7.0
-git push origin v0.7.0
+git tag v0.8.0
+git push origin v0.8.0
 ```
 
 If GitHub has disabled workflows in the fork, enable them in its **Actions** tab first.

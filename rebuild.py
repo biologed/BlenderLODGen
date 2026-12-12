@@ -13,6 +13,7 @@ from . import simplify
 from . import appearance
 from . import budgets
 from . import materials
+from . import shell
 
 
 @dataclass(frozen=True)
@@ -334,6 +335,8 @@ def prepare(context, source, level, ratio=0.5, *, settings=None, from_lod0=False
         ] if settings.surface_transfer else []
         if settings.far_error and settings.surface_transfer:
             appearance_schema.append(sorted(appearance.tile_periods(template).items()))
+        if settings.outer_shell:
+            appearance_schema.append(("opaque", shell.opaque(mesh, template)))
         # Validate group weights on evaluated data as well as the editable input.
         try:
             guard = simplify._Guard(mesh, template, settings)

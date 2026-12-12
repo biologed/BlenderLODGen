@@ -98,6 +98,7 @@ class DeleteLevelTests(SceneTestCase):
         row = entry.levels[4]
         row.remaining_percent = 62
         row.far_lod = True
+        row.outer_shell = True
         row.bend_error_percent = 2.5
         row.material_mode = "SIMPLIFY"
         row.resize_textures = True
@@ -117,6 +118,7 @@ class DeleteLevelTests(SceneTestCase):
         ui._load_levels(None)
         row = entry.levels[3]
         self.assertEqual((row.level, row.remaining_percent, row.far_lod, row.bend_error_percent), (2, 62, True, 2.5))
+        self.assertTrue(row.outer_shell)
         self.assertEqual((row.material_mode, row.resize_textures, row.texture_size), ("SIMPLIFY", True, "256"))
         entry.level_index = 3
         self.assertTrue(ui._previewing(bpy.context, later))

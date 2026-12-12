@@ -245,6 +245,12 @@ class FarTests(SceneTestCase):
             self.assertEqual(face.material_index, int(face.center.y < 0.5 and face.center.x >= 3))
 
     def test_uv_fold_is_rejected_locally_even_with_continuous_shared_edges(self):
+        self.check_fold(s.Settings(far_error=0.03))
+
+    def test_outer_shell_rejects_a_fold_even_without_uv_transfer(self):
+        self.check_fold(s.Settings(far_error=0.03, outer_shell=True, surface_transfer=False))
+
+    def check_fold(self, settings):
         source = self.boards(0.1, 0.1)
         # A continuous fold makes both ends map to u=0. Removing its
         # middle would leave a geometrically valid but UV-degenerate side.
@@ -254,7 +260,7 @@ class FarTests(SceneTestCase):
                     uv = source.data.uv_layers.active.data[i].uv
                     uv.x = 6 - uv.x
         _, _, levels = g.generate(
-            bpy.context, [source], ratio=0.98, count=2, far_errors_by_source={source: {1: 0.03}},
+            bpy.context, [source], ratio=0.98, count=2, settings_by_source={source: settings},
         )[0]
         result = levels[1]
         self.assertEqual(json.loads(result[g.REDUCTION_KEY])["straightened_parts"], 1)
