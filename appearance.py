@@ -1,11 +1,12 @@
-"""Chart-guided transfer of mesh-backed shader fields on private LOD meshes."""
+"""Local, seam-aware transfer of mesh-backed shader fields on private LOD meshes."""
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass
+from itertools import chain
 
 import numpy as np
 from mathutils import Vector
-from mathutils.bvhtree import BVHTree
+from mathutils.geometry import closest_point_on_tri
 
 
 class TransferError(ValueError):
@@ -147,7 +148,6 @@ class Reference:
         self.tag = "__lodgen_surface_" + uuid.uuid4().hex
         self.data = {}
         self.locked_positions = set()
-        self._trees = {}
         if not self.channels:
             return
         self.positions = _array(mesh.vertices, "co", 3)
@@ -179,14 +179,16 @@ class Reference:
                 edges[tuple(sorted((a, b)))].append(
                     (face.index, loop, following) if a < b else (face.index, following, loop)
                 )
-        self.charts = self._charts(edges, len(mesh.polygons))
-        self._grouped = defaultdict(list)
-        for index, face in enumerate(self.faces):
-            self._grouped[int(self.charts[face])].append(index)
+        self._build_fans(edges, len(mesh.loops))
         locked = self._color_boundaries(edges)
         self.locked_positions = {tuple(mesh.vertices[index].co) for index in locked}
 
-    def _charts(self, edges, count):
+    def _build_fans(self, edges, count):
+        """Join corners locally at each vertex, not whole UV islands.
+
+        A sleeve can unwrap to one connected chart. Its two sides at the cut
+        still need separate projections, even when the seam isn't marked.
+        """
         parent = list(range(count))
 
         def find(index):
@@ -208,16 +210,28 @@ class Reference:
                 for channel in uv_channels
             ):
                 continue
-            parent[find(a[0])] = find(b[0])
-        return np.array([find(index) for index in range(count)], dtype=np.int32)
+            # Edge records are ordered by vertex, regardless of winding.
+            parent[find(a[1])] = find(b[1])
+            parent[find(a[2])] = find(b[2])
+
+        points = list(map(Vector, self.positions))
+        self._triangle_vectors = [tuple(points[i] for i in tri) for tri in self.triangles.tolist()]
+        self._face_triangles = [[] for _ in self.corners]
+        self._fans = []
+        # Share the incident lists rather than building a quadratic set of
+        # triangle pairs around high-valence vertices.
+        incident = defaultdict(list)
+        for index, loops in enumerate(self.loops.tolist()):
+            self._face_triangles[self.faces[index]].append(index)
+            fans = tuple(incident[find(loop)] for loop in loops)
+            self._fans.append(fans)
+            for fan in fans:
+                fan.append(index)
 
     def _color_boundaries(self, edges):
         colors = [channel for channel in self.channels if channel.color]
         if not colors:
             return set()
-        face_triangles = {}
-        for index, face in enumerate(self.faces):
-            face_triangles.setdefault(int(face), index)
         normals = np.cross(self.points[:, 1] - self.points[:, 0], self.points[:, 2] - self.points[:, 0])
         normals /= np.maximum(np.linalg.norm(normals, axis=1)[:, None], 1e-30)
         locked = set()
@@ -229,7 +243,7 @@ class Reference:
             if self.materials[a[0]] != self.materials[b[0]]:
                 locked.update(edge)
                 continue
-            ai, bi = face_triangles[a[0]], face_triangles[b[0]]
+            ai, bi = self._face_triangles[a[0]][0], self._face_triangles[b[0]][0]
             # Do not freeze every ridge of a beam merely because its sides have
             # different lighting colors. Guard color changes within a flat side.
             if float(normals[ai] @ normals[bi]) < 1 - 1e-7:
@@ -260,15 +274,30 @@ class Reference:
         self.tag = attribute.name
         attribute.data.foreach_set("value", list(range(len(mesh.polygons))))
 
-    def _tree(self, chart):
-        if chart not in self._trees:
-            indices = np.array(self._grouped[chart], dtype=np.int32)
-            vertices, remapped = np.unique(self.triangles[indices].ravel(), return_inverse=True)
-            tree = BVHTree.FromPolygons(
-                self.positions[vertices].tolist(), remapped.reshape((-1, 3)).tolist(), all_triangles=True,
-            )
-            self._trees[chart] = tree, indices
-        return self._trees[chart]
+    def _local_triangle(self, face, point):
+        # A global nearest point can be on a different turn of a folded
+        # surface, even inside one UV chart. Walk downhill from the carried
+        # face through continuous fans. Do not cross a gap to a closer layer.
+        candidates = self._face_triangles[face]
+        seen = set()
+        best = None
+        distance = float("inf")
+        while True:
+            previous = best
+            for index in candidates:
+                if index in seen:
+                    continue
+                seen.add(index)
+                nearest = closest_point_on_tri(point, *self._triangle_vectors[index])
+                squared = (nearest - point).length_squared
+                # Settle ties on a shared edge identically from either side.
+                if squared < distance or (squared == distance and best is not None and index < best):
+                    best, distance = index, squared
+            if best is None:
+                raise TransferError("An input face has no usable surface")
+            if best == previous:
+                return best
+            candidates = chain.from_iterable(self._fans[best])
 
     def transfer(self, mesh, *, uv_only=False):
         channels = [channel for channel in self.channels if not uv_only or channel.uv]
@@ -278,33 +307,26 @@ class Reference:
         if attribute is None or attribute.domain != "FACE":
             raise TransferError("Appearance face provenance was lost")
         original_faces = _array(attribute.data, "value", 1, np.int32).ravel()
-        if len(original_faces) != len(mesh.polygons) or np.any(original_faces < 0) or np.any(original_faces >= len(self.charts)):
+        if (len(original_faces) != len(mesh.polygons) or np.any(original_faces < 0)
+                or np.any(original_faces >= len(self.corners))):
             raise TransferError("Appearance face provenance became invalid")
         positions = _array(mesh.vertices, "co", 3)
         source_triangles = np.zeros(len(mesh.loops), dtype=np.int32)
         exact = np.full(len(mesh.loops), -1, dtype=np.int32)
+        # Discontinuous paint can require a sample just inside a face. For
+        # UV-only fields use the same query on both sides of a smooth edge.
+        sample_inside = any(not channel.uv for channel in channels)
         for face in mesh.polygons:
             original_face = int(original_faces[face.index])
-            tree, indices = self._tree(int(self.charts[original_face]))
-            center = positions[list(face.vertices)].mean(axis=0)
-            normal = np.array(face.normal)
+            if sample_inside:
+                center = positions[list(face.vertices)].mean(axis=0)
             for loop in face.loop_indices:
                 point = positions[mesh.loops[loop].vertex_index]
                 exact[loop] = self.corners[original_face].get(tuple(point), -1)
                 if exact[loop] >= 0:
                     continue
-                # Choose a side from inside the output face, then evaluate the
-                # field at the actual vertex. Never sample an adjacent UV chart.
-                query = point + (center - point) * 1e-4
-                _, _, index, distance = tree.find_nearest(Vector(query))
-                if index is None:
-                    raise TransferError("An input UV chart has no usable surface")
-                nearby = tree.find_nearest_range(Vector(query), distance + 1e-5)
-                if nearby:
-                    _, _, index, _ = max(
-                        nearby, key=lambda hit: float(np.dot(np.array(hit[1]), normal)),
-                    )
-                source_triangles[loop] = indices[index]
+                query = point + (center - point) * 1e-4 if sample_inside else point
+                source_triangles[loop] = self._local_triangle(original_face, Vector(query))
         vertices = _array(mesh.loops, "vertex_index", 1, np.int32).ravel()
         relative = positions[vertices] - self.points[source_triangles, 0]
         coordinates = np.einsum("nij,nj->ni", self.inverse[source_triangles], relative)

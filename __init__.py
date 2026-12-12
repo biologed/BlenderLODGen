@@ -2,7 +2,7 @@ bl_info = {
     "name": "LODGen",
     "description": "Editable LOD lists, per-level budgets and confirmed rebuilding",
     "author": "F1dg3t, biologed",
-    "version": (0, 8, 1),
+    "version": (0, 8, 2),
     "blender": (5, 3, 1),
     "location": "View3D > Sidebar > Create Tab > LODGen",
     "warning": "",

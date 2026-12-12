@@ -226,6 +226,76 @@ class AppearanceTests(SceneTestCase):
         finally:
             bpy.data.meshes.remove(candidate)
 
+    def ribbon(self, section, *, closed=False):
+        vertices = [(x, y, z) for x, z in section for y in (0, 1)]
+        faces = []
+        for i in range(len(section) if closed else len(section) - 1):
+            a, b = 2 * i, 2 * ((i + 1) % len(section))
+            faces.append((a, b, b + 1, a + 1))
+        mesh = bpy.data.meshes.new("Ribbon")
+        mesh.from_pydata(vertices, [], faces)
+        obj = bpy.data.objects.new("Ribbon", mesh)
+        bpy.context.scene.collection.objects.link(obj)
+        layer = mesh.uv_layers.new(name="SurfaceUV")
+        for face in mesh.polygons:
+            for corner, (u, v) in zip(face.loop_indices, ((0, 0), (1, 0), (1, 1), (0, 1))):
+                layer.data[corner].uv = (0.1 + (face.index + u) * 0.07, v)
+        self.material(obj)
+        return obj
+
+    def test_one_connected_uv_island_keeps_both_sides_of_its_unmarked_cut(self):
+        # A sleeve unrolled into a single, non-tileable strip. The last quad
+        # is closer to the moved corner, but is on the other side of the cut.
+        obj = self.ribbon([(0, 0), (1, 0), (1, 1), (0, 1)], closed=True)
+        ref = a.Reference(obj.data, obj)
+        candidate = obj.data.copy()
+        try:
+            ref.stamp(candidate)
+            candidate.vertices[0].co = (0.03, 0, 0.22)
+            candidate.update()
+            ref.transfer(candidate)
+            uv = candidate.uv_layers.active.data
+            self.assertAlmostEqual(uv[0].uv.x, 0.1 + 0.03 * 0.07, places=5)
+            self.assertAlmostEqual(uv[13].uv.x, 0.1 + 3.78 * 0.07, places=5)
+            self.assertEqual(tuple(uv[3].uv), tuple(obj.data.uv_layers.active.data[3].uv))
+            self.assertEqual(tuple(uv[14].uv), tuple(obj.data.uv_layers.active.data[14].uv))
+        finally:
+            bpy.data.meshes.remove(candidate)
+
+    def test_transfer_follows_the_original_side_of_a_folded_continuous_strip(self):
+        # The two layers are part of the very same UV chart, even at the fold.
+        obj = self.ribbon([(0, 0), (1, 0), (2, 0), (2, 0.05), (1, 0.05), (0, 0.05)])
+        ref = a.Reference(obj.data, obj)
+        candidate = obj.data.copy()
+        try:
+            ref.stamp(candidate)
+            candidate.vertices[2].co = (1.1, 0, 0.04)
+            candidate.update()
+            ref.transfer(candidate)
+            for corner in (1, 4):
+                self.assertAlmostEqual(candidate.uv_layers.active.data[corner].uv.x, 0.1 + 1.1 * 0.07, places=5)
+        finally:
+            bpy.data.meshes.remove(candidate)
+
+    def test_long_collapse_follows_a_changing_uv_gradient_beyond_the_carried_face(self):
+        obj = self.ribbon([(i, 0) for i in range(6)])
+        mesh = obj.data
+        for loop in mesh.loops:
+            x = mesh.vertices[loop.vertex_index].co.x
+            mesh.uv_layers.active.data[loop.index].uv.x = x * x
+        ref = a.Reference(mesh, obj)
+        candidate = bpy.data.meshes.new("Reduced strip")
+        try:
+            # One remaining quad, carrying the first face's provenance.
+            candidate.from_pydata([(0, 0, 0), (4.5, 0, 0), (4.5, 1, 0), (0, 1, 0)], [], [(0, 1, 2, 3)])
+            candidate.uv_layers.new(name="SurfaceUV")
+            ref.stamp(candidate)
+            ref.transfer(candidate)
+            for corner in (1, 2):
+                self.assertAlmostEqual(candidate.uv_layers.active.data[corner].uv.x, (16 + 25) / 2)
+        finally:
+            bpy.data.meshes.remove(candidate)
+
     def test_missing_provenance_never_becomes_an_accepted_lod(self):
         source = self.grid()
         before = source_record(source)

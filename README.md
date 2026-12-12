@@ -11,7 +11,7 @@ the minimum version in the manifest is not a claim that every newer version is s
 Create independent editable LOD snapshots with Blender's Decimate modifier and optional passes for distant levels.
 
 > [!WARNING]
-> Version 0.8.1 targets **static meshes**, not automatic retopology or export.
+> Version 0.8.2 targets **static meshes**, not automatic retopology or export.
 > Creation never overwrites existing sets. Rebuilding or deleting a derived level requires confirmation.
 > Source and LOD0 are protected.
 > Profiles do not infer wood/metal roles from names and do not guarantee the full silhouette or holes.
@@ -44,7 +44,7 @@ Select source meshes in Object Mode, add them to the list, then create a new LOD
 - Confirmed rebuild of one derived level from the previous LOD, with stale-confirmation checks and rollback.
 - Per-source General / Hard Surface / Thin Parts recipes and explicit binary-weight protection groups.
 - Automatic preservation of **Mark Sharp** boundaries during creation, Far LOD and single-level rebuilds.
-- Chart-guided UV/corner-field transfer and automatic protection of flat painted boundaries.
+- Seam-aware UV/corner-field transfer and automatic protection of flat painted boundaries.
 - Per-level **Materials** choices, estimated draw calls, optional texture resizing and packed Base Color bakes.
 - **Tiled + Tint** can combine compatible wood, brick or fabric shaders while reusing the original repeating image.
 
@@ -293,8 +293,16 @@ active material outputs (UV maps, color attributes and named float/vector corner
 It also protects material/open boundaries and paint-value/gradient breaks within a flat surface when
 color fields are used. These automatic locks are private; no groups are painted onto the source.
 
-Private face provenance keeps transfer inside the original material/UV chart, rather than taking UVs
-from the nearest adjacent board side. Unchanged original corners retain their exact field values.
+Each reduced face remembers its input face. For a moved corner the search starts there and walks
+locally toward the new position through triangles connected by matching material and UV coordinates.
+This keeps the two sides of a cut separate even on a single unrolled UV island and avoids jumping to
+a nearby turn of a coil or fold of a sheet. Actual UV splits count even without **Mark Seam**.
+Unchanged original corners retain their exact field values. Transfer does not pin the seam in space
+or make a non-tiling texture seamless. Use **Protect Group** for edges that must stay fixed.
+
+To update levels made with an older transfer, rebuild **LOD1**, then **LOD2** and so on in order.
+Review any hand edits to each target first: a rebuild replaces that level's mesh.
+
 Creation references the fixed LOD0 snapshot until a successful bend or shell pass. Straightened sides can span
 several tiled charts and shell cuts create new boundaries, so the checked result becomes the next reference.
 A confirmed rebuild starts from the current previous level, including that level's hand edits.
@@ -436,11 +444,11 @@ Create a `dist/` directory if it does not exist, then use Blender's own extensio
 ```shell
 blender --background --factory-startup --command extension validate .
 blender --background --factory-startup --command extension build --source-dir . --output-dir dist
-blender --background --factory-startup --command extension validate dist/lod_gen-0.8.1.zip
-blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/check_package.py -- dist/lod_gen-0.8.1.zip --register --tests
+blender --background --factory-startup --command extension validate dist/lod_gen-0.8.2.zip
+blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/check_package.py -- dist/lod_gen-0.8.2.zip --register --tests
 ```
 
-Replace `0.8.1` with the version in `blender_manifest.toml` when it changes.
+Replace `0.8.2` with the version in `blender_manifest.toml` when it changes.
 NumPy is provided by the supported Blender distribution; the extension does not download dependencies.
 The `[build].paths` list controls the package contents; add new runtime modules/assets there.
 The installer excludes repository metadata, CI scripts and build output.
@@ -468,8 +476,8 @@ For a new release, update the version in `blender_manifest.toml` (and the legacy
 in `__init__.py` while it remains), then commit and push those changes before tagging. For example:
 
 ```shell
-git tag v0.8.1
-git push origin v0.8.1
+git tag v0.8.2
+git push origin v0.8.2
 ```
 
 If GitHub has disabled workflows in the fork, enable them in its **Actions** tab first.
