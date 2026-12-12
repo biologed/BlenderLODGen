@@ -11,7 +11,7 @@ the minimum version in the manifest is not a claim that every newer version is s
 Create independent editable LOD snapshots using Blender's built-in Decimate modifier.
 
 > [!WARNING]
-> Version 0.4.0 targets **static meshes**, not automatic retopology or export.
+> Version 0.4.1 targets **static meshes**, not automatic retopology or export.
 > Creation never overwrites existing sets. A separate rebuild action can replace one derived mesh
 > only after confirmation; Source, LOD0 and other levels are protected.
 > Profiles do not infer wood/metal roles from names and do not guarantee the full silhouette or holes.
@@ -52,6 +52,10 @@ Select source meshes in Object Mode, add them to the list, then create a new LOD
 2. Disable the old upstream **LODGen** first, if it is enabled.
 3. In Blender, open **Edit → Preferences → Add-ons → Install from Disk…** and select that ZIP.
 4. Enable this fork's **LODGen**.
+
+Use **0.4.1 or later** rather than 0.4.0: it fixes native extension enabling/updating.
+Scene-list initialization is deferred until Blender lifts its registration-time data restrictions;
+disabling cancels pending initialization. This does not rebuild or save any meshes.
 
 Do not use GitHub's **Code → Download ZIP** as the installer.
 This fork keeps the upstream extension ID, `lod_gen`. Installing into a different extension repository
@@ -235,15 +239,16 @@ Create a `dist/` directory if it does not exist, then use Blender's own extensio
 ```shell
 blender --background --factory-startup --command extension validate .
 blender --background --factory-startup --command extension build --source-dir . --output-dir dist
-blender --background --factory-startup --command extension validate dist/lod_gen-0.4.0.zip
-blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/check_package.py -- dist/lod_gen-0.4.0.zip --register --tests
+blender --background --factory-startup --command extension validate dist/lod_gen-0.4.1.zip
+blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/check_package.py -- dist/lod_gen-0.4.1.zip --register --tests
 ```
 
-Replace `0.4.0` with the version in `blender_manifest.toml` when it changes.
+Replace `0.4.1` with the version in `blender_manifest.toml` when it changes.
 NumPy is provided by the supported Blender distribution; the extension does not download dependencies.
 The `[build].paths` list controls the package contents; add new runtime modules/assets there.
 The installer excludes repository metadata, CI scripts and build output.
-The check imports the built ZIP from a temporary directory and registers/unregisters twice.
+The check imports the built ZIP from a temporary directory and enables/disables twice through
+Blender's native addon loader (including restricted registration and pending-timer cleanup).
 With `--tests`, it also runs synthetic scenes from `tests/`, covering budgets, data preservation,
 ownership, rollback, context guards, list selection, individual/absolute budgets and single-level rebuild behavior,
 including native Undo/Redo snapshots.
@@ -264,8 +269,8 @@ For a new release, update the version in `blender_manifest.toml` (and the legacy
 in `__init__.py` while it remains), then commit and push those changes before tagging. For example:
 
 ```shell
-git tag v0.4.1
-git push origin v0.4.1
+git tag v0.4.2
+git push origin v0.4.2
 ```
 
 If GitHub has disabled workflows in the fork, enable them in its **Actions** tab first.

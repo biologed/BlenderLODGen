@@ -697,6 +697,17 @@ def _load_levels(_):
                     _sync_levels(entry)
 
 
+def _initialize_levels():
+    if not hasattr(bpy.types.Scene, "lodgen_props"):
+        return None
+    # addon_utils.enable() runs register() with restricted bpy.data/context.
+    # Populate UI rows only after Blender has restored access to the scenes.
+    if not hasattr(bpy.data, "scenes"):
+        return 0.1
+    _load_levels(None)
+    return None
+
+
 def register():
     if hasattr(bpy.types.Scene, "lodgen_props") or hasattr(bpy.types.Scene, "lodgen_list_index"):
         raise RuntimeError(
@@ -707,10 +718,15 @@ def register():
     bpy.types.Scene.lodgen_props = PointerProperty(type=LODGenProperties)
     bpy.types.Scene.lodgen_list_index = IntProperty(default=0, min=0, update=_source_index_changed)
     bpy.app.handlers.load_post.append(_load_levels)
-    _load_levels(None)
+    if hasattr(bpy.data, "scenes"):
+        _initialize_levels()
+    else:
+        bpy.app.timers.register(_initialize_levels, first_interval=0.0)
 
 
 def unregister():
+    if bpy.app.timers.is_registered(_initialize_levels):
+        bpy.app.timers.unregister(_initialize_levels)
     bpy.app.handlers.load_post.remove(_load_levels)
     del bpy.types.Scene.lodgen_list_index
     del bpy.types.Scene.lodgen_props

@@ -59,6 +59,7 @@ def check_package(archive_path):
 
 
 def check_registration(archive_path, manifest, *, run_tests=False):
+    import addon_utils
     import bpy
 
     if not bpy.app.background or bpy.data.filepath:
@@ -69,6 +70,7 @@ def check_registration(archive_path, manifest, *, run_tests=False):
         raise RuntimeError(f"Refusing to replace an already loaded package: {package_name}")
 
     before_properties = set(bpy.types.Scene.bl_rna.properties.keys())
+    before_load_handlers = list(bpy.app.handlers.load_post)
     with tempfile.TemporaryDirectory(prefix="lodgen-package-") as directory:
         package_dir = Path(directory) / package_name
         with zipfile.ZipFile(archive_path) as archive:
@@ -76,16 +78,32 @@ def check_registration(archive_path, manifest, *, run_tests=False):
         sys.path.insert(0, directory)
         try:
             addon = importlib.import_module(package_name)
-            for _ in range(2):
-                addon.register()
+            def raise_error(error):
+                raise error
+
+            for cycle in range(2):
+                enabled = addon_utils.enable(package_name, default_set=False, handle_error=raise_error)
+                if enabled is None:
+                    raise RuntimeError("Native addon enable failed")
                 try:
                     if not callable(addon.unregister):
                         raise RuntimeError("Add-on has no unregister function")
+                    if not bpy.app.timers.is_registered(addon.main._initialize_levels):
+                        raise RuntimeError("Native enable must defer scene access until restrictions are lifted")
+                    if cycle == 0:
+                        # Background scripts do not run the UI event loop. Simulate
+                        # its first safe tick; the second cycle tests cancellation
+                        # while initialization is still pending.
+                        addon.main._initialize_levels()
                 finally:
-                    addon.unregister()
+                    addon_utils.disable(package_name, default_set=False, handle_error=raise_error)
                 after_properties = set(bpy.types.Scene.bl_rna.properties.keys())
                 if after_properties != before_properties:
                     raise RuntimeError("Registration cycle left changed Scene properties")
+                if bpy.app.timers.is_registered(addon.main._initialize_levels):
+                    raise RuntimeError("Disabling left an initialization timer")
+                if list(bpy.app.handlers.load_post) != before_load_handlers:
+                    raise RuntimeError("Disabling left changed load handlers")
             if run_tests:
                 addon.register()
                 try:
@@ -103,7 +121,7 @@ def check_registration(archive_path, manifest, *, run_tests=False):
                 if name == package_name or name.startswith(package_name + "."):
                     del sys.modules[name]
 
-    print(f"Registration/unregistration passed twice in Blender {bpy.app.version_string}")
+    print(f"Native enable/disable passed twice in Blender {bpy.app.version_string}")
     if not run_tests:
         print("LOD generation and visual quality were not tested.")
     else:
