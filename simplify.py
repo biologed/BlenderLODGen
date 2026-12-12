@@ -107,9 +107,8 @@ def _triangles(mesh):
     return len(mesh.loop_triangles)
 
 
-def _parts(mesh):
-    """Face-connected vertex components; loose authoring edges do not join parts."""
-    parent = list(range(len(mesh.vertices)))
+def _disjoint_sets(size):
+    parent = list(range(size))
 
     def find(index):
         while parent[index] != index:
@@ -117,6 +116,12 @@ def _parts(mesh):
             index = parent[index]
         return index
 
+    return parent, find
+
+
+def _parts(mesh):
+    """Face-connected vertex components; loose authoring edges do not join parts."""
+    parent, find = _disjoint_sets(len(mesh.vertices))
     used = set()
     for polygon in mesh.polygons:
         vertices = list(polygon.vertices)
@@ -128,6 +133,56 @@ def _parts(mesh):
     for index in sorted(used):
         components.setdefault(find(index), []).append(index)
     return list(components.values()), used
+
+
+def _edge_sides(mesh):
+    """Return each two-sided edge and its two face indices, independent of winding."""
+    edges = appearance._array(mesh.loops, "edge_index", 1, np.int32).ravel()
+    sizes = appearance._array(mesh.polygons, "loop_total", 1, np.int32).ravel()
+    faces = np.repeat(np.arange(len(sizes), dtype=np.int32), sizes)
+    counts = np.bincount(edges, minlength=len(mesh.edges))
+    pairs = np.flatnonzero(counts == 2)
+    starts = np.cumsum(counts)[pairs] - 2
+    by_edge = faces[np.argsort(edges, kind="stable")]
+    return pairs, by_edge[starts], by_edge[starts + 1]
+
+
+def _sharp_regions(mesh):
+    """Track only explicit Sharp cuts, not flat faces, UV seams or a guessed angle."""
+    if "sharp_edge" not in mesh.attributes:
+        return None, []
+    sharp = appearance._array(mesh.edges, "use_edge_sharp", 1, np.bool_).ravel()
+    if not sharp.any():
+        return None, []
+    edges, a, b = _edge_sides(mesh)
+    cuts = sharp[edges]
+    if not cuts.any():
+        return None, []
+    # Blender's calc_smooth_groups also splits every flat-shaded polygon.
+    # Flood through unmarked edges so those splits never turn into Sharp marks.
+    parent, find = _disjoint_sets(len(mesh.polygons))
+    for left, right in zip(a[~cuts].tolist(), b[~cuts].tolist()):
+        parent[find(left)] = find(right)
+    regions = np.fromiter((find(i) + 1 for i in range(len(parent))), dtype=np.int32)
+    # An open crease can be reached from both sides within the same region.
+    # Pin only those edges; closed rims can simplify along their full length.
+    interior = edges[cuts & (regions[a] == regions[b])]
+    pins = []
+    if interior.size:
+        vertices = appearance._array(mesh.edges, "vertices", 2, np.int32)
+        pins = np.unique(vertices[interior]).tolist()
+    return regions, pins
+
+
+def _restore_sharp_edges(mesh, tag):
+    regions = appearance._array(mesh.attributes[tag].data, "value", 1, np.int32).ravel()
+    edges, a, b = _edge_sides(mesh)
+    borders = edges[regions[a] != regions[b]]
+    sharp = appearance._array(mesh.edges, "use_edge_sharp", 1, np.bool_).ravel()
+    if not sharp[borders].all():
+        sharp[borders] = True
+        mesh.edges.foreach_set("use_edge_sharp", sharp)
+        mesh.update()
 
 
 def _positions(mesh):
@@ -166,21 +221,31 @@ class _Guard:
                 _, axes = np.linalg.eigh(relative.T @ relative)
                 projected = relative @ axes
                 self.bounds[label] = (center, axes, projected.min(axis=0), projected.max(axis=0))
-        suffix = uuid.uuid4().hex
-        self.component_tag = f"__lodgen_parts_{suffix}" if self.guard_parts else ""
-        self.anchor_tag = f"__lodgen_pins_{suffix}" if self.anchors else ""
+        self.component_tag = ""
+        self.anchor_tag = ""
+        self.sharp_tag = ""
+        self.sharp_limit = 0
         self.side_tag = ""
 
     @property
     def names(self):
-        return [name for name in (self.component_tag, self.anchor_tag, self.side_tag) if name]
+        return [name for name in (self.component_tag, self.anchor_tag, self.sharp_tag, self.side_tag) if name]
 
     def stamp(self, mesh):
+        suffix = uuid.uuid4().hex
+        regions, pins = _sharp_regions(mesh)
+        if regions is not None:
+            layer = mesh.attributes.new(name=f"__lodgen_sharp_{suffix}", type="INT", domain="FACE")
+            self.sharp_tag = layer.name
+            self.sharp_limit = len(regions)
+            layer.data.foreach_set("value", regions)
+            for index in pins:
+                self.anchors[index + 1] = tuple(mesh.vertices[index].co)
         # Adding a layer can invalidate earlier RNA attribute handles.
-        if self.component_tag:
-            self.component_tag = mesh.attributes.new(name=self.component_tag, type="INT", domain="POINT").name
-        if self.anchor_tag:
-            self.anchor_tag = mesh.attributes.new(name=self.anchor_tag, type="INT", domain="POINT").name
+        if self.guard_parts:
+            self.component_tag = mesh.attributes.new(name=f"__lodgen_parts_{suffix}", type="INT", domain="POINT").name
+        if self.anchors:
+            self.anchor_tag = mesh.attributes.new(name=f"__lodgen_pins_{suffix}", type="INT", domain="POINT").name
         if self.component_tag:
             values = [0] * len(mesh.vertices)
             for label, indices in enumerate(self.parts, 1):
@@ -194,6 +259,13 @@ class _Guard:
 
     def check(self, mesh, *, check_bounds=True):
         self.out_of_bounds.clear()
+        if self.sharp_tag:
+            layer = mesh.attributes.get(self.sharp_tag)
+            if layer is None or layer.domain != "FACE" or layer.data_type != "INT":
+                return "Sharp edge regions were lost"
+            regions = appearance._array(layer.data, "value", 1, np.int32)
+            if np.any(regions <= 0) or np.any(regions > self.sharp_limit):
+                return "Sharp edge regions became invalid"
         parts, rendered = _parts(mesh)
         if self.anchor_tag:
             attribute = mesh.attributes.get(self.anchor_tag)
@@ -265,7 +337,9 @@ class _Guard:
             return [], 0
         return np.flatnonzero(mask).tolist(), cost
 
-    def strip(self, mesh):
+    def finish(self, mesh):
+        if self.sharp_tag:
+            _restore_sharp_edges(mesh, self.sharp_tag)
         for name in self.names:
             attribute = mesh.attributes.get(name)
             if attribute is not None:
@@ -381,8 +455,8 @@ def reduce(
         if not auto_group:
             group = working.vertex_groups.new(name="__LODGen_fixed_" + uuid.uuid4().hex)
             auto_group = group.name
-            # Combine the artist's mask and appearance locks without ever
-            # adding retry weights to the artist's group, even after planar.
+            # Combine the artist's mask with appearance, crease and bend locks
+            # without adding retry weights to the artist's group, even after planar.
             if guard.anchor_tag:
                 pins = working_mesh.attributes[guard.anchor_tag].data
                 group.add([i for i, item in enumerate(pins) if item.value in guard.anchors], 1.0, "REPLACE")
@@ -394,7 +468,7 @@ def reduce(
         # Invert influence: weight 1 cannot participate in edge collapses.
         modifier.invert_vertex_group = True
         modifier.vertex_group_factor = 1.0
-        if locked or straightened:
+        if len(guard.anchors) > guard.user_anchor_count:
             pin_vertices([])
         elif settings.protected_group:
             modifier.vertex_group = settings.protected_group
@@ -474,7 +548,8 @@ def reduce(
         reason = "kept full input: " + reason
         if surface and not own_surface:
             surface.stamp(accepted)
-    guard.strip(accepted)
+    else:
+        guard.finish(accepted)
     if surface and own_surface:
         surface.strip(accepted)
     actual = _triangles(accepted)

@@ -131,6 +131,21 @@ class FarTests(SceneTestCase):
         )
         self.assertEqual(source_record(source), before)
 
+    def test_straightened_board_retains_sharp_sides_and_smooth_diagonals(self):
+        source = self.boards(0.08)
+        source.data.shade_smooth()
+        source.data.set_sharp_from_angle(angle=math.radians(30))
+        source.data.update()
+        _, _, levels = g.generate(
+            bpy.context, [source], count=2, far_errors_by_source={source: {1: 0.035}},
+        )[0]
+        result = levels[1]
+        self.assertEqual(json.loads(result[g.REDUCTION_KEY])["straightened_parts"], 1)
+        self.assertEqual(g.triangle_count(result.data), 12)
+        self.assertEqual(sum(edge.use_edge_sharp for edge in result.data.edges), 12)
+        self.assertEqual(result.data.calc_smooth_groups()[1], 6)
+        self.assertFalse(any(a.name.startswith("__lodgen_") for a in result.data.attributes))
+
     def test_one_open_joint_stays_intact_beside_a_simplified_span(self):
         source = self.boards(0.08, 0.06, open_first=True)
         _, _, levels = g.generate(

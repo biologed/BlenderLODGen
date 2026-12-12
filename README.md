@@ -11,7 +11,7 @@ the minimum version in the manifest is not a claim that every newer version is s
 Create independent editable LOD snapshots with Blender's Decimate modifier and an optional bend pass for distant levels.
 
 > [!WARNING]
-> Version 0.6.0 targets **static meshes**, not automatic retopology or export.
+> Version 0.6.1 targets **static meshes**, not automatic retopology or export.
 > Creation never overwrites existing sets. A separate rebuild action can replace one derived mesh
 > only after confirmation; Source, LOD0 and other levels are protected.
 > Profiles do not infer wood/metal roles from names and do not guarantee the full silhouette or holes.
@@ -41,6 +41,7 @@ Select source meshes in Object Mode, add them to the list, then create a new LOD
 - Scrollable Source/LOD list in **N → Create → LODGen**: selecting a row previews/selects its object.
 - Confirmed rebuild of one derived level from the previous LOD, with stale-confirmation checks and rollback.
 - Per-source General / Hard Surface / Thin Parts recipes and explicit binary-weight protection groups.
+- Automatic preservation of **Mark Sharp** boundaries during creation, Far LOD and single-level rebuilds.
 - Chart-guided UV/corner-field transfer and automatic protection of flat painted boundaries.
 - Per-level **Materials** choices, estimated draw calls, optional texture resizing and packed Base Color bakes.
 - **Tiled + Tint** can combine compatible wood, brick or fabric shaders while reusing the original repeating image.
@@ -178,6 +179,13 @@ mesh into guessed wood/metal categories or remove small components by name/size.
 **Planar Angle** controls the Hard Surface pre-pass. Its delimiters are Normal, Material, Seam, Sharp and UV;
 these delimiters apply to the planar pass, not to the subsequent Collapse stage.
 Planar can get below the requested triangle budget without padding the mesh back up.
+
+All profiles carry **Mark Sharp** boundaries from the actual input level, even with **Transfer UV / Corner Fields**
+off. The add-on tracks which faces belong on each side of a crease and restores Sharp on the edges between
+surviving regions after simplification. A rounded rim can use fewer edges and still separate the cap from
+the sides. Marks that do not divide the surface into separate regions get their endpoints pinned instead,
+which can limit reduction. Flat faces and UV seams alone do not add Sharp marks. No global smoothing angle
+is applied. Editing a previous LOD's marks affects the next confirmed rebuild, not existing snapshots.
 
 For **Protect Group**, choose an existing vertex group: weight **1 means fixed**, weight **0 means free**.
 Fractional weights and empty/missing groups are refused, not treated as locks.
@@ -364,18 +372,18 @@ Create a `dist/` directory if it does not exist, then use Blender's own extensio
 ```shell
 blender --background --factory-startup --command extension validate .
 blender --background --factory-startup --command extension build --source-dir . --output-dir dist
-blender --background --factory-startup --command extension validate dist/lod_gen-0.6.0.zip
-blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/check_package.py -- dist/lod_gen-0.6.0.zip --register --tests
+blender --background --factory-startup --command extension validate dist/lod_gen-0.6.1.zip
+blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/check_package.py -- dist/lod_gen-0.6.1.zip --register --tests
 ```
 
-Replace `0.6.0` with the version in `blender_manifest.toml` when it changes.
+Replace `0.6.1` with the version in `blender_manifest.toml` when it changes.
 NumPy is provided by the supported Blender distribution; the extension does not download dependencies.
 The `[build].paths` list controls the package contents; add new runtime modules/assets there.
 The installer excludes repository metadata, CI scripts and build output.
 The check imports the built ZIP from a temporary directory and enables/disables twice through
 Blender's native addon loader (including restricted registration and pending-timer cleanup).
 With `--tests`, it also runs synthetic scenes from `tests/`, covering budgets, data preservation,
-ownership, rollback, context guards, list selection, bend limits, UV seams, material restoration,
+ownership, rollback, context guards, list selection, bend limits, Sharp boundaries, UV seams, material restoration,
 tiling, packed image sampling, texture resizing, atlas compatibility and single-level rebuild behavior,
 including native Undo/Redo snapshots.
 It never opens or saves a user `.blend` or preferences.
@@ -395,8 +403,8 @@ For a new release, update the version in `blender_manifest.toml` (and the legacy
 in `__init__.py` while it remains), then commit and push those changes before tagging. For example:
 
 ```shell
-git tag v0.6.0
-git push origin v0.6.0
+git tag v0.6.1
+git push origin v0.6.1
 ```
 
 If GitHub has disabled workflows in the fork, enable them in its **Actions** tab first.

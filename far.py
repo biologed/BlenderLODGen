@@ -326,6 +326,6 @@ def straighten(mesh, template, guard, surface, staging):
                 i for i, item in enumerate(candidate.attributes[guard.anchor_tag].data)
                 if item.value in guard.anchors
             )
-        guard.strip(candidate)
+        guard.finish(candidate)
         return candidate, sorted(pins), len(changed)
     return None, [], 0
