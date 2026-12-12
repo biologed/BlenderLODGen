@@ -53,9 +53,23 @@ jobs:
       - name: Download verified Blender release
         run: |
           archive="$RUNNER_TEMP/blender.tar.xz"
-          curl --fail --location --retry 3 \
-            "https://download.blender.org/release/Blender${BLENDER_SERIES}/blender-${BLENDER_VERSION}-linux-x64.tar.xz" \
-            --output "$archive"
+          downloaded=false
+          for base in \
+            "https://download.blender.org/release" \
+            "https://ftp.nluug.nl/pub/graphics/blender/release" \
+            "https://ftp.halifax.rwth-aachen.de/blender/release"
+          do
+            echo "Downloading Blender from $base"
+            if curl --fail --location --retry 1 --connect-timeout 20 --max-time 120 \
+              "$base/Blender${BLENDER_SERIES}/blender-${BLENDER_VERSION}-linux-x64.tar.xz" \
+              --output "$archive"
+            then
+              downloaded=true
+              break
+            fi
+            echo "::warning::Download from $base failed; trying the next release mirror."
+          done
+          test "$downloaded" = true
           printf '%s  %s\n' "$BLENDER_SHA256" "$archive" | sha256sum --check -
           mkdir -p "$RUNNER_TEMP/blender"
           tar --extract --xz --file "$archive" --directory "$RUNNER_TEMP/blender" --strip-components=1

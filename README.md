@@ -88,6 +88,7 @@ and does not open or save a user `.blend` or preferences.
 - No personal access token or repository secrets are required: publishing uses `GITHUB_TOKEN`
   with write permission only in the release job.
 - GitHub Actions and Blender downloads are pinned to commit SHAs and SHA-256 checksums respectively.
+  Downloads can fall back to release mirrors, but must always match the same pinned checksum.
 
 For a new release, update the version in `blender_manifest.toml` (and the legacy `bl_info` version
 in `__init__.py` while it remains), then commit and push those changes before tagging. For example:
