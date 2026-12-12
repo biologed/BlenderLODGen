@@ -102,15 +102,18 @@ class RebuildTests(SceneTestCase):
         source.vertex_groups.new(name="Pin").add(list(range(len(source.data.vertices))), 0.7, "REPLACE")
         _, root, levels = self.generate(source)
         target = levels[2]
-        uv = target.data.uv_layers.new(name="HandUV")
-        label = target.data.attributes.new(name="Label", type="STRING", domain="FACE")
+        target.data.uv_layers.new(name="HandUV")
+        target.data.attributes.new(name="Label", type="STRING", domain="FACE")
         for name in ("ColorA", "ColorB"):
             target.data.color_attributes.new(name=name, type="FLOAT_COLOR", domain="CORNER")
         target.data.color_attributes.render_color_index = 0
         edits = [
             lambda: setattr(target.data.vertices[0].co, "x", target.data.vertices[0].co.x + 0.125),
-            lambda: setattr(uv.data[0].uv, "x", 0.25),
-            lambda: setattr(label.data[0], "value", b"edited" if isinstance(label.data[0].value, bytes) else "edited"),
+            lambda: setattr(target.data.uv_layers["HandUV"].data[0].uv, "x", 0.25),
+            lambda: setattr(
+                target.data.attributes["Label"].data[0], "value",
+                b"edited" if isinstance(target.data.attributes["Label"].data[0].value, bytes) else "edited",
+            ),
             lambda: target.vertex_groups["Pin"].add([0], 0.9, "REPLACE"),
             lambda: setattr(target.data.color_attributes, "render_color_index", 1),
         ]

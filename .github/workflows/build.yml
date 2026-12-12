@@ -111,6 +111,13 @@ jobs:
           blender --background --factory-startup --disable-autoexec --python-exit-code 1 \
             --python scripts/check_package.py -- dist/*.zip --register --tests
 
+      - name: Report Blender crash diagnostics
+        if: failure()
+        run: |
+          if [ -f /tmp/blender.crash.txt ]; then
+            cat /tmp/blender.crash.txt
+          fi
+
       - name: Upload installable ZIP
         if: matrix.publish
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
