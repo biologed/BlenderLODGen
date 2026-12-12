@@ -1,4 +1,4 @@
-"""Create-only static LOD generation. Never adopt or replace existing data."""
+"""Create-only static LOD generation and shared staging helpers."""
 
 import math
 import uuid
@@ -13,6 +13,8 @@ SET_KEY = "_lodgen_set"
 LEVEL_KEY = "_lodgen_level"
 COUNT_KEY = "_lodgen_count"
 TRIANGLES_KEY = "_lodgen_triangles"
+MESH_SET_KEY = "_lodgen_mesh_set"
+MESH_LEVEL_KEY = "_lodgen_mesh_level"
 SCHEMA = "blenderlodgen.static.v1"
 MAX_LEVELS = 8
 UNSUPPORTED_MODIFIERS = {
@@ -51,6 +53,24 @@ def _animated(data):
     )
 
 
+def _validate_static_mesh(obj, *, require_faces=True):
+    if obj is None or obj.type != "MESH":
+        raise GenerationError("Every entry must reference an existing mesh object")
+    if obj.library or obj.override_library:
+        raise GenerationError(f"{obj.name}: linked/library override objects are not supported")
+    if obj.data.shape_keys or _animated(obj) or _animated(obj.data):
+        raise GenerationError(f"{obj.name}: shape keys and animated geometry are not supported")
+    if obj.constraints or obj.parent_type != "OBJECT":
+        raise GenerationError(f"{obj.name}: constraints and bone/vertex parenting are not supported")
+    if obj.rigid_body or obj.instance_type != "NONE":
+        raise GenerationError(f"{obj.name}: physics bodies and object instancing are not supported")
+    unsupported = [modifier.type for modifier in obj.modifiers if modifier.type in UNSUPPORTED_MODIFIERS]
+    if unsupported or obj.find_armature():
+        raise GenerationError(f"{obj.name}: rigs, Geometry Nodes and simulation modifiers are not supported")
+    if require_faces and not obj.data.polygons:
+        raise GenerationError(f"{obj.name}: the mesh has no faces")
+
+
 def _preflight(context, sources, ratio, count):
     if context.mode != "OBJECT":
         raise GenerationError("Switch to Object Mode first; Edit/Sculpt data will not be changed")
@@ -62,31 +82,17 @@ def _preflight(context, sources, ratio, count):
         raise GenerationError("Add at least one source mesh")
     unique = []
     for source in sources:
-        if source is None or source.type != "MESH":
-            raise GenerationError("Every list entry must reference an existing mesh object")
+        _validate_static_mesh(source)
         if source in unique:
             continue
         if source.get(SET_KEY):
             raise GenerationError(f"{source.name}: a generated LOD cannot be used as a source")
-        if source.library or source.override_library:
-            raise GenerationError(f"{source.name}: linked/library override objects are not supported")
         if source_sets(context.scene, source):
             raise GenerationError(
                 f"{source.name}: a LOD set already exists; existing levels are never overwritten"
             )
         if source.name not in context.view_layer.objects or not source.visible_get(view_layer=context.view_layer):
             raise GenerationError(f"{source.name}: make the source visible in the active view layer")
-        if source.data.shape_keys or _animated(source) or _animated(source.data):
-            raise GenerationError(f"{source.name}: shape keys and animated geometry are not supported")
-        if source.constraints or source.parent_type != "OBJECT":
-            raise GenerationError(f"{source.name}: constraints and bone/vertex parenting are not supported")
-        if source.rigid_body or source.instance_type != "NONE":
-            raise GenerationError(f"{source.name}: physics bodies and object instancing are not supported")
-        unsupported = [modifier.type for modifier in source.modifiers if modifier.type in UNSUPPORTED_MODIFIERS]
-        if unsupported or source.find_armature():
-            raise GenerationError(f"{source.name}: rigs, Geometry Nodes and simulation modifiers are not supported")
-        if not source.data.polygons:
-            raise GenerationError(f"{source.name}: the source has no faces")
         unique.append(source)
     return unique
 
@@ -119,14 +125,15 @@ class _Staging:
         parent.children.link(collection)
         return collection
 
-    def copy_object(self, source, mesh, collection, name):
+    def copy_object(self, source, mesh, collection, name, *, keep_modifiers=False):
         obj = source.copy()
         self.objects.append(obj)
         obj.name = name
         obj.data = mesh
         obj.use_fake_user = False
-        for modifier_name in list(obj.modifiers.keys()):
-            obj.modifiers.remove(obj.modifiers[modifier_name])
+        if not keep_modifiers:
+            for modifier_name in list(obj.modifiers.keys()):
+                obj.modifiers.remove(obj.modifiers[modifier_name])
         obj.animation_data_clear()
         obj.hide_render = True
         collection.objects.link(obj)
@@ -139,6 +146,12 @@ class _Staging:
             raise RuntimeError("Temporary mesh unexpectedly has users")
         self.meshes.remove(mesh)
         bpy.data.meshes.remove(mesh)
+
+    def discard_collection(self, collection):
+        if collection.objects or collection.children:
+            raise RuntimeError("Temporary collection is not empty")
+        self.collections.remove(collection)
+        bpy.data.collections.remove(collection)
 
 
 def _evaluated_mesh(context, obj, staging):
@@ -209,6 +222,8 @@ def generate(context, sources, ratio=0.5, count=3):
                 obj = staging.copy_object(source, mesh, collection, f"{source.name}_LOD{level}")
                 obj[SET_KEY] = set_id
                 obj[LEVEL_KEY] = level
+                mesh[MESH_SET_KEY] = set_id
+                mesh[MESH_LEVEL_KEY] = level
                 context.view_layer.update()
                 if not _same_transform(obj.matrix_world, source.matrix_world):
                     raise GenerationError(f"{source.name}: could not preserve the source world transform")

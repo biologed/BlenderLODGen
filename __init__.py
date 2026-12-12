@@ -1,8 +1,8 @@
 bl_info = {
     "name": "LODGen",
-    "description": "Create editable static LOD snapshots without overwriting existing work",
+    "description": "Create static LODs and explicitly rebuild one selected level",
     "author": "F1dg3t, biologed",
-    "version": (0, 1, 0),
+    "version": (0, 2, 0),
     "blender": (4, 5, 0),
     "location": "View3D > Sidebar > Create Tab > LODGen",
     "warning": "",
@@ -11,9 +11,10 @@ bl_info = {
 }
 
 import importlib
-from . import generation, main
+from . import generation, rebuild, main
 
 importlib.reload(generation)
+importlib.reload(rebuild)
 importlib.reload(main)
 
 def register():

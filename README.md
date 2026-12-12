@@ -2,7 +2,7 @@
 
 [![Build extension](https://github.com/biologed/BlenderLODGen/actions/workflows/build.yml/badge.svg)](https://github.com/biologed/BlenderLODGen/actions/workflows/build.yml)
 
-Fork of [F1dg3tXD/LODGen](https://github.com/F1dg3tXD/LODGen), with create-only static LOD generation and automated Blender Extension packaging.
+Fork of [F1dg3tXD/LODGen](https://github.com/F1dg3tXD/LODGen), with create-only batch generation, explicit single-level rebuilding and automated Blender Extension packaging.
 The manifest requires Blender **4.5 or newer**; CI builds, checks registration and runs synthetic generation regressions on **4.5.1** and **5.3.1**.
 Blender 6 is not currently tested.
 
@@ -10,9 +10,10 @@ Blender 6 is not currently tested.
 Create independent editable LOD snapshots using Blender's built-in Decimate modifier.
 
 > [!WARNING]
-> Version 0.1.0 is a **create-only safety baseline for static meshes**, not an automatic retopology or export solution.
-> Existing generated sets are never overwritten, even if they appear unedited.
-> Per-part simplification, controlled regeneration and visual checks on real assets are still separate work.
+> Version 0.2.0 targets **static meshes**, not automatic retopology or export.
+> Creation never overwrites existing sets. A separate rebuild action can replace one derived mesh
+> only after confirmation; Source, LOD0 and other levels are protected.
+> Per-part simplification and visual checks on real assets are still separate work.
 > Inspect silhouettes, thin parts, UVs and shading before accepting any generated level.
 
 ---
@@ -34,6 +35,7 @@ Select source meshes in Object Mode, add them to the list, then create a new LOD
 - Ownership uses metadata and a source datablock reference, never collection names or stripped `.001` suffixes.
 - All newly created data is rolled back if any source fails; temporary meshes are removed on success.
 - Explicit Source/LOD viewport preview in **N → Create → LODGen**.
+- Confirmed rebuild of one derived level from the previous LOD, with stale-confirmation checks and rollback.
 
 ---
 
@@ -66,16 +68,45 @@ Snapshots are grouped under `LODGen — <source name>` and initially hidden in e
 They are disabled for rendering: the original keeps its previous render visibility.
 Preview shows/selects a level only in the active view layer; it never changes render flags.
 In Local View, the shown target is included in that viewport's isolation.
-Triangle labels are counts recorded at creation, not live statistics after hand editing.
+Triangle labels are counts recorded at creation/rebuild, not live statistics after hand editing.
 Use **Source** to return to the original before editing it.
+
+### Rebuild one derived level
+
+1. Select the source entry in the list. The original source may remain hidden while previewing a LOD.
+2. Under **Rebuild one derived level**, choose **Target LOD** (`1` or higher) and **Rebuild Ratio**.
+3. Click **Rebuild LOD…**, review the input and target triangle counts, check
+   **Discard mesh edits on this LOD**, and confirm.
+
+`LOD2` is rebuilt from the **current LOD1**, including its hand edits and supported viewport modifiers.
+It is **not** rebuilt from Source, and does not trigger a cascade into LOD3 or later levels.
+LOD0 is not refreshed automatically after editing Source.
+The target Object, parent, transforms, collection links, material bindings, selection and visibility stay intact;
+only its mesh is replaced, together with the recorded triangle count/rebuild ratio.
+The selected mesh's geometry, UVs, colors, weights and custom normals are replaced by the reduced input.
+
+The confirmation token covers the actual input geometry and target data. Changing either while the
+dialog is open invalidates the request. Evaluation or installation errors restore the old target mesh and metadata.
+The operator has native Undo support; it does not offer a last-operation adjustment panel that could bypass confirmation.
+
+For this safety stage:
+
+- Input and target must have aligned world transforms, matching material bindings and matching vertex-group definitions.
+- The target must have no modifiers; supported static modifiers on the input are evaluated on a private copy.
+- Shared/instanced/linked collections, target Object references outside its level, ambiguous levels and unsupported rigs/data
+  cause refusal, not automatic repair. Shared **mesh data** is supported: its other users retain the old mesh.
+- Unused replaced meshes are removed only with verified ownership, no other users, no fake user and no asset/library flags.
+  Meshes from 0.1.0 have no mesh-ownership tags and are retained rather than guessed safe to delete.
+  Such detached legacy meshes can remain as orphans until Blender/manual purging; this is not a permanent backup.
+- A cleanup warning after successful installation does not claim that the rebuild was rolled back.
 
 ### Existing sets and limitations
 
 - If any requested source already has a set owned by this fork, the **whole request is refused**.
-  Hand edits are protected by not replacing existing levels at all, not by guessing whether they changed.
+  Creation never replaces existing levels or guesses whether they changed; only the separate confirmed rebuild can replace one.
 - Old upstream LODGen collections and unrelated objects are not adopted, cleared or migrated.
-- After editing a source, its snapshots do not update automatically. Controlled per-level rebuild is not implemented yet.
-  Manually remove an old set only if you intend to discard it and its edits; keep a copy when needed.
+- After editing Source, its snapshots do not update automatically. Rebuild updates only the explicitly selected derived level.
+  Updating LOD0 from Source or rebuilding an entire chain is not implemented.
 - Sources must be local, visible static meshes. Shape keys, animated data, constraints, rigs,
   Geometry Nodes, simulation modifiers, library overrides, physics bodies, instancing and bone/vertex parenting
   are rejected instead of silently baking unsupported behavior.
@@ -95,16 +126,17 @@ Create a `dist/` directory if it does not exist, then use Blender's own extensio
 ```shell
 blender --background --factory-startup --command extension validate .
 blender --background --factory-startup --command extension build --source-dir . --output-dir dist
-blender --background --factory-startup --command extension validate dist/lod_gen-0.1.0.zip
-blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/check_package.py -- dist/lod_gen-0.1.0.zip --register --tests
+blender --background --factory-startup --command extension validate dist/lod_gen-0.2.0.zip
+blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/check_package.py -- dist/lod_gen-0.2.0.zip --register --tests
 ```
 
-Replace `0.1.0` with the version in `blender_manifest.toml` when it changes.
+Replace `0.2.0` with the version in `blender_manifest.toml` when it changes.
 The `[build].paths` list controls the package contents; add new runtime modules/assets there.
 The installer excludes repository metadata, CI scripts and build output.
 The check imports the built ZIP from a temporary directory and registers/unregisters twice.
 With `--tests`, it also runs synthetic scenes from `tests/`, covering budgets, data preservation,
-ownership, rollback, context guards and preview behavior. It never opens or saves a user `.blend` or preferences.
+ownership, rollback, context guards, preview and single-level rebuild behavior, including native Undo/Redo snapshots.
+It never opens or saves a user `.blend` or preferences.
 
 ### GitHub Actions and releases
 
@@ -121,13 +153,13 @@ For a new release, update the version in `blender_manifest.toml` (and the legacy
 in `__init__.py` while it remains), then commit and push those changes before tagging. For example:
 
 ```shell
-git tag v0.1.1
-git push origin v0.1.1
+git tag v0.2.1
+git push origin v0.2.1
 ```
 
 If GitHub has disabled workflows in the fork, enable them in its **Actions** tab first.
-These checks cover packaging, registration and synthetic generation behavior, not real-asset visual quality,
-interactive Undo/Redo or export compatibility.
+These checks cover packaging, registration and synthetic generation/rebuild behavior, not real-asset visual quality,
+the interactive confirmation dialog or export compatibility.
 
 ---
 

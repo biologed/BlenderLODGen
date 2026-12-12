@@ -1,0 +1,349 @@
+"""Explicit single-level rebuilds, bound to a freshly confirmed scene snapshot."""
+
+from array import array
+from dataclasses import dataclass
+import hashlib
+import json
+import math
+
+import bpy
+
+from . import generation as g
+
+
+@dataclass(frozen=True)
+class RebuildPlan:
+    token: str
+    source_name: str
+    target_name: str
+    level: int
+    ratio: float
+    current_triangles: int
+    input_triangles: int
+
+
+@dataclass(frozen=True)
+class RebuildResult:
+    target_name: str
+    triangles: int
+    retained_previous_mesh: bool
+    cleanup_warning: str = ""
+
+
+def _plain(value):
+    if isinstance(value, bpy.types.ID):
+        return ["ID", value.as_pointer(), value.name_full]
+    if isinstance(value, bytes):
+        return ["bytes", value.hex()]
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return value
+    if hasattr(value, "keys"):
+        return {key: _plain(value[key]) for key in sorted(value.keys())}
+    return [_plain(item) for item in value]
+
+
+def _json(value):
+    try:
+        return json.dumps(_plain(value), sort_keys=True, ensure_ascii=True, allow_nan=False).encode()
+    except (TypeError, ValueError) as error:
+        raise g.GenerationError(f"Cannot safely fingerprint scene data: {error}") from error
+
+
+def _mesh_digest(mesh):
+    """Include topology, every attribute, normals, deform weights and materials."""
+    digest = hashlib.sha256()
+
+    def add(value):
+        payload = _json(value)
+        digest.update(len(payload).to_bytes(8, "little"))
+        digest.update(payload)
+
+    def numeric(collection, field, kind, width):
+        values = array(kind, [0]) * (len(collection) * width)
+        collection.foreach_get(field, values)
+        if kind == "f" and not all(math.isfinite(value) for value in values):
+            raise g.GenerationError(f"Mesh field {field!r} contains non-finite values")
+        digest.update(len(values).to_bytes(8, "little"))
+        digest.update(values.tobytes())
+
+    add([len(mesh.vertices), len(mesh.edges), len(mesh.loops), len(mesh.polygons)])
+    numeric(mesh.vertices, "co", "f", 3)
+    numeric(mesh.edges, "vertices", "i", 2)
+    numeric(mesh.loops, "vertex_index", "i", 1)
+    for field in ("loop_start", "loop_total", "material_index"):
+        numeric(mesh.polygons, field, "i", 1)
+    add([polygon.use_smooth for polygon in mesh.polygons])
+    for attribute in sorted(mesh.attributes, key=lambda item: item.name):
+        add([attribute.name, attribute.domain, attribute.data_type, len(attribute.data)])
+        if not attribute.data:
+            continue
+        properties = attribute.data[0].bl_rna.properties
+        field = next((name for name in ("value", "vector", "color", "matrix") if name in properties), None)
+        if field is None:
+            raise g.GenerationError(f"Cannot safely fingerprint attribute {attribute.name!r}")
+        prop = properties[field]
+        if prop.type in {"FLOAT", "INT"}:
+            numeric(attribute.data, field, "f" if prop.type == "FLOAT" else "i", prop.array_length or 1)
+        else:
+            add([getattr(item, field) for item in attribute.data])
+    add(mesh.has_custom_normals)
+    numeric(mesh.corner_normals, "vector", "f", 3)
+    add([[tuple((group.group, group.weight)) for group in vertex.groups] for vertex in mesh.vertices])
+    add([material for material in mesh.materials])
+    add(mesh.uv_layers.active_index)
+    add([uv.name for uv in mesh.uv_layers if uv.active_render])
+    color_selection = {
+        name: getattr(mesh.color_attributes, name)
+        for name in (
+            "active_color_index", "render_color_index", "active_color_name", "default_color_name"
+        )
+        if hasattr(mesh.color_attributes, name)
+    }
+    add(color_selection)
+    return digest.hexdigest()
+
+
+def _bindings(obj):
+    return (
+        [(slot.link, slot.material.as_pointer() if slot.material else None) for slot in obj.material_slots],
+        [(group.name, group.lock_weight) for group in obj.vertex_groups],
+    )
+
+
+def _object_state(obj):
+    return {
+        "id": obj.as_pointer(),
+        "name": obj.name_full,
+        "mesh_id": obj.data.as_pointer(),
+        "mesh": _mesh_digest(obj.data),
+        "mesh_properties": {key: obj.data[key] for key in obj.data.keys()},
+        "properties": {key: obj[key] for key in obj.keys()},
+        "matrix": obj.matrix_world,
+        "parent": obj.parent,
+        "parent_inverse": obj.matrix_parent_inverse,
+        "bindings": _bindings(obj),
+        "collections": sorted(collection.as_pointer() for collection in obj.users_collection),
+    }
+
+
+def _preflight(context, source, level, ratio):
+    if context.mode != "OBJECT":
+        raise g.GenerationError("Switch to Object Mode before rebuilding a level")
+    if isinstance(level, bool) or not isinstance(level, int) or level < 1:
+        raise g.GenerationError("Only derived levels LOD1 and above can be rebuilt; Source/LOD0 are protected")
+    if not math.isfinite(ratio) or not 0 < ratio <= 1:
+        raise g.GenerationError("The ratio must be greater than zero and at most one")
+    if source is None:
+        raise g.GenerationError("Select an existing source entry")
+    roots = g.source_sets(context.scene, source)
+    if len(roots) != 1:
+        raise g.GenerationError("Expected exactly one owned LOD set for this source")
+    root = roots[0]
+    set_id = root.get(g.SET_KEY)
+    count = root.get(g.COUNT_KEY)
+    counts = root.get(g.TRIANGLES_KEY)
+    if (
+        not isinstance(set_id, str) or not set_id
+        or isinstance(count, bool) or not isinstance(count, int)
+        or not 1 <= count <= g.MAX_LEVELS or level >= count
+        or counts is None or len(counts) != count
+        or any(isinstance(value, bool) or not isinstance(value, int) or value < 0 for value in counts)
+    ):
+        raise g.GenerationError("The LOD set metadata is incomplete or the requested level does not exist")
+    collections = list(g._collections(root))
+    for collection in collections:
+        if (
+            collection.library or collection.override_library
+            or collection.users - int(collection.use_fake_user) != 1
+        ):
+            raise g.GenerationError("Shared, instanced or linked LOD collections cannot be rebuilt")
+    containing_scenes = [
+        scene for scene in bpy.data.scenes if root in set(g._collections(scene.collection))
+    ]
+    if containing_scenes != [context.scene]:
+        raise g.GenerationError("The LOD set must belong only to the active scene")
+
+    def find(index):
+        matches = [
+            obj for obj in root.all_objects
+            if obj.get(g.SET_KEY) == set_id
+            and isinstance(obj.get(g.LEVEL_KEY), int)
+            and not isinstance(obj.get(g.LEVEL_KEY), bool)
+            and obj.get(g.LEVEL_KEY) == index
+        ]
+        if len(matches) != 1:
+            raise g.GenerationError(f"LOD{index} is missing or ambiguous; no data was changed")
+        return matches[0]
+
+    previous, target = find(level - 1), find(level)
+    g._validate_static_mesh(previous)
+    g._validate_static_mesh(target, require_faces=False)
+    if (
+        previous.data.library or previous.data.override_library
+        or target.data.library or target.data.override_library
+    ):
+        raise g.GenerationError("Linked/override meshes cannot participate in a rebuild")
+    if target.modifiers:
+        raise g.GenerationError("Apply or remove modifiers on the target level before rebuilding it")
+    if (
+        len(target.users_collection) != 1
+        or target.users_collection[0] not in collections
+        or target.users - int(target.use_fake_user) != 1
+    ):
+        raise g.GenerationError("The target object is shared or referenced outside its owned level")
+    if target.name not in context.view_layer.objects or previous.name not in context.view_layer.objects:
+        raise g.GenerationError("Enable both levels in the active view layer; viewport-hidden levels are supported")
+    context.view_layer.update()
+    if not g._same_transform(previous.matrix_world, target.matrix_world):
+        raise g.GenerationError("Align the previous and target world transforms before rebuilding")
+    if _bindings(previous) != _bindings(target):
+        raise g.GenerationError("Material bindings and vertex-group definitions must match the previous level")
+    return root, previous, target
+
+
+def _snapshot(context, previous, staging):
+    """Evaluate a private visible copy; never unhide or edit the input level."""
+    collection = staging.collection("__LODGen_rebuild__", context.scene.collection)
+    mesh = previous.data.copy()
+    staging.meshes.append(mesh)
+    mesh.use_fake_user = False
+    temporary = staging.copy_object(
+        previous, mesh, collection, "__LODGen_input__", keep_modifiers=True
+    )
+    temporary.hide_viewport = False
+    snapshot = g._evaluated_mesh(context, temporary, staging)
+    staging.discard_temporary(temporary, mesh)
+    return collection, snapshot
+
+
+def _state(context, source, root, previous, target):
+    return {
+        "scene": context.scene.as_pointer(),
+        "layer": context.view_layer.as_pointer(),
+        "frame": [context.scene.frame_current, context.scene.frame_subframe],
+        "source": [source.as_pointer(), source.name_full],
+        "root": [root.as_pointer(), {key: root[key] for key in root.keys()}],
+        "previous": _object_state(previous),
+        "target": _object_state(target),
+    }
+
+
+def prepare(context, source, level, ratio=0.5):
+    """Return labels and a content token, without keeping any new datablocks."""
+    root, previous, target = _preflight(context, source, level, ratio)
+    ratio = float(ratio)
+    before = _json(_state(context, source, root, previous, target))
+    with g._Staging() as staging:
+        _, mesh = _snapshot(context, previous, staging)
+        input_triangles = g.triangle_count(mesh)
+        if input_triangles == 0:
+            raise g.GenerationError("The evaluated previous level is empty")
+        if len(mesh.materials) != len(target.material_slots):
+            raise g.GenerationError("Evaluated material layout differs from the target bindings")
+        input_digest = _mesh_digest(mesh)
+    _preflight(context, source, level, ratio)
+    if before != _json(_state(context, source, root, previous, target)):
+        raise g.GenerationError("Scene data changed while preparing the rebuild; try again")
+    token = hashlib.sha256(
+        before + _json([level, ratio, input_triangles, input_digest])
+    ).hexdigest()
+    return RebuildPlan(
+        token, source.name, target.name, level, ratio,
+        g.triangle_count(target.data), input_triangles,
+    )
+
+
+def _build_candidate(context, previous, ratio, staging):
+    collection, mesh = _snapshot(context, previous, staging)
+    temporary = staging.copy_object(previous, mesh, collection, "__LODGen_reduce__")
+    temporary.hide_viewport = False
+    modifier = temporary.modifiers.new("LODGen rebuild", "DECIMATE")
+    modifier.decimate_type = "COLLAPSE"
+    modifier.ratio = ratio
+    modifier.use_collapse_triangulate = True
+    modifier.use_symmetry = False
+    candidate = g._evaluated_mesh(context, temporary, staging)
+    staging.discard_temporary(temporary, mesh)
+    staging.discard_collection(collection)
+    return candidate
+
+
+def _install_mesh(target, mesh):
+    target.data = mesh
+
+
+def _record_rebuild(root, target, level, ratio, triangles):
+    counts = list(root[g.TRIANGLES_KEY])
+    counts[level] = triangles
+    root[g.TRIANGLES_KEY] = counts
+    target["_lodgen_rebuild_ratio"] = ratio
+
+
+def _owned_disposable(mesh, set_id, level):
+    return (
+        mesh.get(g.MESH_SET_KEY) == set_id
+        and mesh.get(g.MESH_LEVEL_KEY) == level
+        and mesh.users == 0 and not mesh.use_fake_user
+        and mesh.library is None and mesh.override_library is None
+        and mesh.asset_data is None
+    )
+
+
+def _remove_owned_mesh(mesh):
+    bpy.data.meshes.remove(mesh)
+
+
+def rebuild(context, source, level, ratio=0.5, *, confirmed=False, token=""):
+    """Replace only the selected mesh after explicit, non-stale confirmation."""
+    if not confirmed or not token:
+        raise g.GenerationError("Explicit confirmation and a fresh rebuild token are required")
+    plan = prepare(context, source, level, ratio)
+    if token != plan.token:
+        raise g.GenerationError("Rebuild confirmation is stale; reopen the confirmation dialog")
+    ratio = plan.ratio
+    root, previous, target = _preflight(context, source, level, ratio)
+    old_mesh = target.data
+    old_pointer = old_mesh.as_pointer()
+    old_counts = list(root[g.TRIANGLES_KEY])
+    ratio_key = "_lodgen_rebuild_ratio"
+    old_ratio = target.get(ratio_key)
+    had_ratio = ratio_key in target
+    with g._Staging() as staging:
+        mesh = _build_candidate(context, previous, ratio, staging)
+        triangles = g.triangle_count(mesh)
+        if triangles == 0 or triangles > plan.input_triangles:
+            raise g.GenerationError("The rebuilt level is empty or unexpectedly larger than its input")
+        if len(mesh.materials) != len(target.material_slots):
+            raise g.GenerationError("Rebuilding changed the material layout; the target was not replaced")
+        # A handler/script may have edited the input or target during evaluation.
+        if prepare(context, source, level, ratio).token != token:
+            raise g.GenerationError("Scene data changed during rebuilding; the target was not replaced")
+        mesh[g.MESH_SET_KEY] = root[g.SET_KEY]
+        mesh[g.MESH_LEVEL_KEY] = level
+        bindings = _bindings(target)
+        try:
+            _install_mesh(target, mesh)
+            _record_rebuild(root, target, level, ratio, triangles)
+            if _bindings(target) != bindings:
+                raise g.GenerationError("Mesh replacement changed object bindings")
+        except Exception:
+            target.data = old_mesh
+            root[g.TRIANGLES_KEY] = old_counts
+            if had_ratio:
+                target[ratio_key] = old_ratio
+            elif ratio_key in target:
+                del target[ratio_key]
+            raise
+        staging.committed = True
+    retained = True
+    cleanup_warning = ""
+    try:
+        if _owned_disposable(old_mesh, root[g.SET_KEY], level):
+            _remove_owned_mesh(old_mesh)
+            retained = False
+    except Exception as error:
+        # Installation already succeeded. Do not falsely report a rollback, or
+        # dereference an ID that a failing cleanup hook may already have freed.
+        cleanup_warning = f"{type(error).__name__}: {error}"
+        retained = any(mesh.as_pointer() == old_pointer for mesh in bpy.data.meshes)
+    return RebuildResult(target.name, triangles, retained, cleanup_warning)

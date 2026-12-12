@@ -52,12 +52,15 @@ def source_record(source):
     )
 
 
-class GenerationTests(unittest.TestCase):
+class SceneTestCase(unittest.TestCase):
     def setUp(self):
         self.assertTrue(bpy.app.background)
         if bpy.context.mode != "OBJECT":
             bpy.ops.object.mode_set(mode="OBJECT")
         bpy.context.scene.lodgen_props.objects.clear()
+        for scene in list(bpy.data.scenes):
+            if scene != bpy.context.scene:
+                bpy.data.scenes.remove(scene)
         for obj in list(bpy.data.objects):
             bpy.data.objects.remove(obj, do_unlink=True)
         for collection in list(bpy.data.collections):
@@ -87,6 +90,8 @@ class GenerationTests(unittest.TestCase):
             for a, b in zip(row_a, row_b):
                 self.assertAlmostEqual(a, b, places=5)
 
+
+class GenerationTests(SceneTestCase):
     def test_constant_ratio_to_previous_level(self):
         source = self.sphere(subdivisions=5)
         _, root, levels = self.generate(source, count=6)

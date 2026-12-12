@@ -107,7 +107,7 @@ def check_registration(archive_path, manifest, *, run_tests=False):
     if not run_tests:
         print("LOD generation and visual quality were not tested.")
     else:
-        print("Synthetic generation regressions passed; visual asset quality was not tested.")
+        print("Synthetic generation/rebuild regressions passed; visual asset quality was not tested.")
 
 
 def main():
