@@ -227,7 +227,10 @@ class _Guard:
                 ):
                     self.out_of_bounds.add(label)
             if self.out_of_bounds:
-                return "Part dimensions would exceed the allowed change"
+                return (
+                    f"Trial exceeded the {self.settings.bounds_error * 100:g}% bounds limit "
+                    f"on {len(self.out_of_bounds)} of {len(self.bounds)} parts"
+                )
         return ""
 
     def local_retry(self, mesh, remaining):
@@ -242,8 +245,8 @@ class _Guard:
         mesh.calc_loop_triangles()
         vertices = np.empty(3 * len(mesh.loop_triangles), dtype=np.int32)
         mesh.loop_triangles.foreach_get("vertices", vertices)
-        # Reserve the full cost of these parts instead of forcing the rest
-        # of the model to absorb their reduction. Never loosen the checks.
+        # Reserve the full cost only for the fallback. Other parts may
+        # still have enough room to meet the original budget.
         cost = np.count_nonzero(mask[vertices[::3]])
         if not cost or 2 * cost >= remaining:
             return [], 0
@@ -347,32 +350,52 @@ def reduce(
             modifier.vertex_group = settings.protected_group
     base_count = _triangles(working_mesh)
     trial_ratio = min(1.0, requested / max(1, base_count))
-    attempts = 0
+    tighter_ratio = None
     accepted = None
     transferred = False
-    for _ in range(MAX_ATTEMPTS):
-        attempts += 1
+    for attempts in range(1, MAX_ATTEMPTS + 1):
         modifier.ratio = trial_ratio
         candidate = evaluate(context, working, staging)
         count = _triangles(candidate)
         failure = guard.check(candidate)
-        if 0 < count <= input_count and not failure:
+        if not 0 < count <= input_count:
+            failure = failure or "invalid triangle count"
+        if not failure:
+            if accepted is not None and count >= _triangles(accepted):
+                staging.discard_mesh(candidate)
+                break
             try:
-                transferred = surface.transfer(candidate) if surface else False
+                candidate_transferred = surface.transfer(candidate) if surface else False
             except appearance.TransferError as error:
-                failure = str(error)
-        if 0 < count <= input_count and not failure:
-            accepted = candidate
-            break
-        reason = failure or "invalid triangle count"
+                failure = str(error) or "appearance transfer failed"
+        if not failure:
+            if accepted is not None:
+                staging.discard_mesh(accepted)
+            accepted, transferred = candidate, candidate_transferred
+            # With the offending parts pinned, try the pre-reserve budget
+            # again. Keep the validated mesh until a smaller one passes both
+            # the dimensional and appearance checks, within the same cap.
+            if tighter_ratio is None or count <= requested:
+                break
+            trial_ratio, tighter_ratio = tighter_ratio, None
+            continue
+
+        reason = failure
         staging.discard_mesh(candidate)
-        if attempts < MAX_ATTEMPTS:
-            indices, cost = guard.local_retry(working_mesh, base_count - count)
-            if indices:
-                pin_vertices(indices)
+        if attempts == MAX_ATTEMPTS:
+            break
+        indices, cost = guard.local_retry(working_mesh, base_count - count)
+        if indices:
+            pin_vertices(indices)
+            # Once a fallback exists, add any new locks at the tighter ratio.
+            if accepted is None:
+                tighter_ratio = trial_ratio
                 trial_ratio = (count + cost) / base_count
-            else:
-                trial_ratio = (trial_ratio + 1.0) * 0.5
+        elif accepted is not None:
+            break
+        else:
+            tighter_ratio = None
+            trial_ratio = (trial_ratio + 1.0) * 0.5
     if accepted is not None and auto_group:
         clean = staging.copy_object(working, accepted, collection, "__LODGen_fixed_clean__")
         clean.vertex_groups.remove(clean.vertex_groups[auto_group])

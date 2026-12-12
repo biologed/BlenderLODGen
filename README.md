@@ -11,7 +11,7 @@ the minimum version in the manifest is not a claim that every newer version is s
 Create independent editable LOD snapshots using Blender's built-in Decimate modifier.
 
 > [!WARNING]
-> Version 0.4.3 targets **static meshes**, not automatic retopology or export.
+> Version 0.4.4 targets **static meshes**, not automatic retopology or export.
 > Creation never overwrites existing sets. A separate rebuild action can replace one derived mesh
 > only after confirmation; Source, LOD0 and other levels are protected.
 > Profiles do not infer wood/metal roles from names and do not guarantee the full silhouette or holes.
@@ -162,11 +162,16 @@ This is a component/bounds guard, not a proof of surface distance, preserved hol
 The tolerance is relative to each operation's current input, not a global LOD0 bound; deviations can accumulate across levels.
 Mark critical rims, corners and endpoints explicitly when needed.
 
-If a result fails the guards, the add-on makes at most four native reduction attempts with progressively
-larger budgets, then keeps a copy of the full input if needed. For isolated bounds failures it temporarily
-fixes the affected components and reserves their triangle cost when that is cheaper than halving the savings
-across the entire mesh. Every retry passes the same checks. The extra locks are private and do not paint
-the user's group. A fully fixed input is copied exactly; the dialog identifies it before replacement.
+The add-on makes at most four Collapse attempts. For isolated bounds failures it temporarily fixes the
+affected components when that costs less than halving the savings across the mesh. It keeps a checked
+fallback with their triangle cost reserved, then retries the tighter budget with those parts fixed.
+The smaller mesh replaces that fallback only if it passes the same geometry and appearance checks.
+If no attempt passes, the add-on keeps a full copy of the input. Temporary locks never paint the user's
+group. A fully fixed input is copied exactly; the dialog identifies it before replacement.
+
+For example, **75% of a 17,345-triangle LOD1** requests 13,008 triangles for LOD2. A result of 13,007
+meets that budget: an edge collapse can remove two triangles at once. If a bounds check limits reduction,
+the report shows the tolerance and how many parts exceeded it in the rejected trial.
 A **limited** warning means the requested ratio was not achieved. Actual triangle counts and recipe/reduction
 reports are saved on each owned LOD Object (`_lodgen_recipe`, `_lodgen_reduction`).
 Temporary identity attributes are removed before handoff; Source and LOD0 geometry remain unchanged.
@@ -262,11 +267,11 @@ Create a `dist/` directory if it does not exist, then use Blender's own extensio
 ```shell
 blender --background --factory-startup --command extension validate .
 blender --background --factory-startup --command extension build --source-dir . --output-dir dist
-blender --background --factory-startup --command extension validate dist/lod_gen-0.4.3.zip
-blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/check_package.py -- dist/lod_gen-0.4.3.zip --register --tests
+blender --background --factory-startup --command extension validate dist/lod_gen-0.4.4.zip
+blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/check_package.py -- dist/lod_gen-0.4.4.zip --register --tests
 ```
 
-Replace `0.4.3` with the version in `blender_manifest.toml` when it changes.
+Replace `0.4.4` with the version in `blender_manifest.toml` when it changes.
 NumPy is provided by the supported Blender distribution; the extension does not download dependencies.
 The `[build].paths` list controls the package contents; add new runtime modules/assets there.
 The installer excludes repository metadata, CI scripts and build output.
@@ -292,8 +297,8 @@ For a new release, update the version in `blender_manifest.toml` (and the legacy
 in `__init__.py` while it remains), then commit and push those changes before tagging. For example:
 
 ```shell
-git tag v0.4.3
-git push origin v0.4.3
+git tag v0.4.4
+git push origin v0.4.4
 ```
 
 If GitHub has disabled workflows in the fork, enable them in its **Actions** tab first.

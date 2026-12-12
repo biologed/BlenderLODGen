@@ -95,7 +95,7 @@ class ProfileTests(SceneTestCase):
         self.assertEqual([group.name for group in levels[1].vertex_groups], ["Fixed"])
         self.assert_no_private_attributes(levels[1], {a.name for a in source.data.attributes})
 
-    def test_one_thin_beam_does_not_block_reducing_the_rest_of_a_mesh(self):
+    def sphere_with_beam(self):
         source = self.sphere(subdivisions=4)
         bm = bmesh.new()
         try:
@@ -106,9 +106,13 @@ class ProfileTests(SceneTestCase):
             bm.to_mesh(source.data)
         finally:
             bm.free()
+        source.vertex_groups.new(name="Fixed").add([0], 1, "REPLACE")
+        return source
+
+    def test_one_thin_beam_does_not_block_reducing_the_rest_of_a_mesh(self):
+        source = self.sphere_with_beam()
         beam = {tuple(v.co) for v in source.data.vertices if v.co.x > 2}
         self.assertEqual(len(beam), 8)
-        source.vertex_groups.new(name="Fixed").add([0], 1, "REPLACE")
         fixed = tuple(source.data.vertices[0].co)
         _, _, levels = self.generate(source, ratio=1, count=2)
         before = source_record(source), source_record(levels[0])
@@ -118,13 +122,59 @@ class ProfileTests(SceneTestCase):
                 plan = r.prepare(bpy.context, source, 1, settings=settings)
                 result = r.rebuild(bpy.context, source, 1, settings=settings, token=plan.token, confirmed=True)
                 mesh = levels[1].data
-                self.assertLess(result.triangles, 0.6 * plan.input_triangles)
+                self.assertLessEqual(result.triangles, plan.requested_triangles)
                 self.assertEqual(len(s._parts(mesh)[0]), 2)
                 self.assertEqual({tuple(v.co) for v in mesh.vertices if v.co.x > 2}, beam)
                 self.assertEqual([group.name for group in levels[1].vertex_groups], ["Fixed"])
                 self.assertEqual([(tuple(v.co), w.weight) for v in mesh.vertices for w in v.groups], [(fixed, 1)])
                 self.assert_no_private_attributes(levels[1], set())
                 self.assertEqual(before, (source_record(source), source_record(levels[0])))
+
+    def test_relative_lod2_can_reach_75_percent_with_the_beam_pinned(self):
+        source = self.sphere_with_beam()
+        _, root, levels = self.generate(source, ratio=1, count=4)
+        peers = (source, levels[0], levels[1], levels[3])
+        before = [source_record(obj) for obj in peers]
+        settings = s.Settings("HARD_SURFACE", protected_group="Fixed")
+        plan = r.prepare(bpy.context, source, 2, 0.75, settings=settings)
+        result = r.rebuild(bpy.context, source, 2, 0.75, settings=settings, token=plan.token, confirmed=True)
+        report = json.loads(levels[2][g.REDUCTION_KEY])
+        self.assertEqual(plan.requested_triangles, 969)
+        # A closed triangulated surface can lose two triangles per collapse.
+        self.assertIn(result.triangles, (968, 969))
+        self.assertEqual(root[g.TRIANGLES_KEY][2], result.triangles)
+        self.assertFalse(result.limited)
+        self.assertEqual(result.reason, "")
+        self.assertTrue(report["appearance_transferred"])
+        self.assertEqual(
+            {tuple(v.co) for v in levels[2].data.vertices if v.co.x > 2},
+            {tuple(v.co) for v in levels[1].data.vertices if v.co.x > 2},
+        )
+        self.assertEqual(before, [source_record(obj) for obj in peers])
+        self.assert_no_private_attributes(levels[2], set())
+        self.assertTrue(all(mesh.users for mesh in bpy.data.meshes))
+
+    def test_failed_tighter_transfer_keeps_the_valid_reduced_mesh(self):
+        source = self.sphere_with_beam()
+        target = int(g.triangle_count(source.data) * 0.75)
+        transfer = s.appearance.Reference.transfer
+
+        def reject_tighter(reference, mesh):
+            if g.triangle_count(mesh) <= target:
+                raise s.appearance.TransferError("Invalid trial UVs")
+            return transfer(reference, mesh)
+
+        with mock.patch.object(s.appearance.Reference, "transfer", reject_tighter):
+            _, _, levels = self.generate_profile(source, s.Settings("THIN"), ratio=0.75, count=2)
+        report = json.loads(levels[1][g.REDUCTION_KEY])
+        self.assertTrue(report["limited"])
+        self.assertEqual(report["reason"], "Invalid trial UVs")
+        self.assertTrue(report["appearance_transferred"])
+        self.assertLess(target, g.triangle_count(levels[1].data))
+        self.assertLess(g.triangle_count(levels[1].data), g.triangle_count(levels[0].data))
+        self.assertEqual([group.name for group in levels[1].vertex_groups], ["Fixed"])
+        self.assert_no_private_attributes(levels[1], set())
+        self.assertTrue(all(mesh.users for mesh in bpy.data.meshes))
 
     def test_partial_protection_still_reduces_the_unprotected_region(self):
         source = self.sphere()
