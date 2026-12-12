@@ -85,6 +85,8 @@ def _sync_levels(entry, *, reset=False):
     props = entry.id_data.lodgen_props
     count = _level_count(entry)
     with _quiet_updates():
+        if entry.ui_message.startswith("Increasing LOD0 targets cannot be converted"):
+            entry.ui_message = ""
         if reset:
             entry.levels.clear()
         initializing = not entry.levels
@@ -116,7 +118,7 @@ def _sync_levels(entry, *, reset=False):
                 if obj and previous and baseline:
                     basis_count = generation.triangle_count(baseline.data if budget.from_lod0 else previous.data)
                     ui_count = generation.triangle_count(baseline.data if entry.from_lod0 else previous.data)
-                    ratio = min(1.0, basis_count * ratio / max(1, ui_count))
+                    ratio = budgets.convert_percent(ratio * 100, basis_count, ui_count) / 100
                 entry.ui_message = "Mixed saved budget bases: review imported percentages before rebuilding"
             row.remaining_percent = 100 * ratio
             row.budget_edited = root is not None
@@ -145,23 +147,66 @@ def _percent_changed(row, context):
         row.budget_edited = True
 
 
+def _conversion_counts(entry, context):
+    """Count the actual rebuild inputs, including supported hidden modifiers."""
+    count = _level_count(entry)
+    objects = [_level_object(entry, level) for level in range(count - 1)]
+    if not objects or any(obj is None for obj in objects):
+        raise generation.GenerationError("Enable/restore the missing LOD inputs before converting budgets")
+    with generation._Staging() as staging:
+        counts = []
+        for obj in objects:
+            if obj.modifiers:
+                if context is None or context.scene != entry.id_data or context.mode != "OBJECT":
+                    raise generation.GenerationError("Switch to Object Mode to evaluate modifier budget inputs")
+                generation._validate_static_mesh(obj)
+                _, mesh = rebuilding._snapshot(context, obj, staging)
+            else:
+                mesh = obj.data
+            counts.append(generation.triangle_count(mesh))
+    return counts
+
+
 def _basis_changed(entry, context):
     if _sync_depth:
         return
     entry.ui_message = ""
     try:
-        ratios = budgets.convert(
-            [row.remaining_percent / 100 for row in entry.levels if row.level > 0],
-            to_lod0=entry.from_lod0,
-        )
-    except ValueError as error:
+        rows = [row for row in entry.levels if row.level > 0]
+        if _root(entry) is None:
+            percentages = [ratio * 100 for ratio in budgets.convert(
+                [row.remaining_percent / 100 for row in rows], to_lod0=entry.from_lod0,
+            )]
+        elif rows:
+            counts = _conversion_counts(entry, context)
+            percentages = [
+                budgets.convert_percent(
+                    row.remaining_percent,
+                    counts[index] if entry.from_lod0 else counts[0],
+                    counts[0] if entry.from_lod0 else counts[index],
+                )
+                for index, row in enumerate(rows)
+            ]
+        else:
+            percentages = []
+    except (ValueError, generation.GenerationError) as error:
         with _quiet_updates():
             entry.from_lod0 = not entry.from_lod0
         entry.ui_message = str(error)
         return
     with _quiet_updates():
-        for row, ratio in zip((row for row in entry.levels if row.level > 0), ratios):
-            row.remaining_percent = ratio * 100
+        for row, percent in zip(rows, percentages):
+            row.remaining_percent = percent
+
+
+def _relative_get(entry):
+    return not entry.from_lod0
+
+
+def _relative_set(entry, value):
+    # Keep existing scene settings/API compatible, but expose the user's
+    # convention: checked = previous LOD, unchecked = absolute LOD0.
+    entry.from_lod0 = not value
 
 
 def _defaults_changed(props, context):
@@ -209,8 +254,8 @@ def _source_index_changed(scene, context):
 class LODGenLevel(PropertyGroup):
     level: IntProperty(default=-1, min=-1, max=generation.MAX_LEVELS - 1)
     remaining_percent: FloatProperty(
-        name="Remaining (%)", subtype="PERCENTAGE", default=50, min=0, max=100, precision=2,
-        description="Target remaining triangles, not protection-group weights; only applied on creation or confirmed rebuild",
+        name="Target (%)", subtype="PERCENTAGE", default=50, min=0, soft_max=100, precision=2,
+        description="Requested triangle budget, not the current mesh percentage; applied only on creation or confirmed rebuild. Above 100% never upsamples",
         update=_percent_changed,
     )
     budget_edited: BoolProperty(default=False, options={"HIDDEN"})
@@ -221,8 +266,12 @@ class LODGenObject(PropertyGroup):
     levels: CollectionProperty(type=LODGenLevel)
     level_index: IntProperty(default=0, min=0, update=_preview_selection)
     from_lod0: BoolProperty(
-        name="Budgets Relative to LOD0", default=False, update=_basis_changed,
-        description="Calculate each target from LOD0, while still reducing the previous LOD; converts nominal percentages without rebuilding",
+        name="Budget From LOD0", default=False, update=_basis_changed, options={"HIDDEN"},
+        description="Internal absolute-budget setting retained for existing files and scripts",
+    )
+    relative_budget: BoolProperty(
+        name="Relative Budget", default=True, get=_relative_get, set=_relative_set,
+        description="Checked: target is a percentage of the previous LOD. Unchecked: percentage of LOD0. Switching preserves targets for existing inputs; never rebuilds",
     )
     ui_message: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
     profile: EnumProperty(name="Profile", items=simplify.PROFILES, default="GENERAL")
@@ -293,6 +342,43 @@ def _level_budget(entry, row):
         raise generation.GenerationError(str(error)) from error
 
 
+def _level_details(entry, row):
+    """Read editable-mesh statistics; no evaluation or data writes during draw."""
+    root = _root(entry)
+    previous = _level_object(entry, row.level - 1) if root else None
+    baseline = _level_object(entry, 0) if root else entry.object_ref
+    if baseline is None or (root and previous is None):
+        raise generation.GenerationError("The budget input or LOD0 is missing / ambiguous")
+    base_count = generation.triangle_count(baseline.data)
+    input_count = generation.triangle_count(previous.data) if previous else base_count
+    if root is None:
+        # A new chain has no guarded results yet. Predict only nominal targets;
+        # creation still uses each actual generated input, not these estimates.
+        for earlier in entry.levels:
+            if 0 < earlier.level < row.level:
+                input_count = min(input_count, _level_budget(entry, earlier).requested(input_count, base_count))
+    if base_count < 1 or input_count < 1:
+        raise generation.GenerationError("The budget input is empty")
+    obj = _level_object(entry, row.level)
+    actual = generation.triangle_count(obj.data) if obj else None
+    try:
+        report = json.loads(obj.get(generation.REDUCTION_KEY, "{}")) if obj else {}
+        if not isinstance(report, dict):
+            report = {}
+    except (ValueError, TypeError):
+        report = {}
+    return {
+        "input_triangles": input_count,
+        "basis_triangles": base_count if entry.from_lod0 else input_count,
+        "target_triangles": _level_budget(entry, row).requested(input_count, base_count),
+        "actual_triangles": actual,
+        "actual_lod0_percent": 100 * actual / base_count if actual is not None else None,
+        "actual_previous_percent": 100 * actual / input_count if actual is not None else None,
+        "modifiers": bool(baseline.modifiers or (previous and previous.modifiers) or (obj and obj.modifiers)),
+        "report": report,
+    }
+
+
 def _selected_state(context):
     entry = _active_entry(context)
     row = _active_level(entry)
@@ -321,7 +407,11 @@ class LODGEN_UL_LevelList(UIList):
         row.label(text=name, icon="LOCKED" if item.level < 1 else "MESH_DATA")
         if obj and obj.type == "MESH":
             suffix = " + modifiers" if obj.modifiers else ""
-            row.label(text=f"{generation.triangle_count(obj.data):,} tri{suffix}")
+            count = generation.triangle_count(obj.data)
+            basis = _level_object(data, 0 if data.from_lod0 else max(0, item.level - 1))
+            basis_count = generation.triangle_count(basis.data) if basis else 0
+            percentage = f" · {100 * count / basis_count:.2f}%" if item.level >= 0 and basis_count else ""
+            row.label(text=f"{count:,} tri{percentage}{suffix}")
         elif _root(data) is not None:
             row.label(text="Missing / ambiguous", icon="ERROR")
         elif item.level > 0:
@@ -473,7 +563,7 @@ class LODGEN_OT_Rebuild(Operator):
     bl_options = {"UNDO"}
 
     level: IntProperty(default=1, min=1, max=generation.MAX_LEVELS - 1)
-    ratio: FloatProperty(default=0.5, min=0, max=1.0)
+    ratio: FloatProperty(default=0.5, min=0, soft_max=1.0)
     from_lod0: BoolProperty(default=False)
     use_selected: BoolProperty(default=False, options={"HIDDEN", "SKIP_SAVE"})
     selection_key: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
@@ -602,7 +692,7 @@ class LODGEN_PT_MainPanel(Panel):
                 box.prop(props, "iterations")
                 box.prop(props, "decimation_scale")
             row = layout.row(align=True)
-            row.label(text="Levels · select to preview")
+            row.label(text="Levels · actual mesh / %")
             row.operator("lodgen.refresh_levels", text="", icon="FILE_REFRESH")
             layout.template_list(
                 "LODGEN_UL_LevelList", "", entry, "levels", entry, "level_index",
@@ -611,7 +701,7 @@ class LODGEN_PT_MainPanel(Panel):
             if len(entry.levels) != _level_count(entry) + 1:
                 layout.label(text="Level metadata changed; refresh the list", icon="ERROR")
             if _level_count(entry) > 1:
-                layout.prop(entry, "from_lod0")
+                layout.prop(entry, "relative_budget")
             selected = _active_level(entry)
             box = layout.box()
             if selected and selected.level > 0:
@@ -620,21 +710,26 @@ class LODGEN_PT_MainPanel(Panel):
                 box.prop(selected, "remaining_percent")
                 basis = "LOD0" if entry.from_lod0 else f"LOD{level - 1}"
                 box.label(text=f"Budget basis: {basis}")
-                box.label(text=f"Geometry input: current LOD{level - 1}")
                 previous = _level_object(entry, level - 1)
-                baseline = _level_object(entry, 0) if entry.from_lod0 else previous
-                if previous and baseline:
-                    try:
-                        requested = _level_budget(entry, selected).requested(
-                            generation.triangle_count(previous.data), generation.triangle_count(baseline.data),
-                        )
-                        box.label(text=f"Target: {requested:,} tri (before guards)")
-                        if previous.modifiers or baseline.modifiers:
-                            box.label(text="Modifier-evaluated counts shown on confirmation")
-                        elif requested > generation.triangle_count(previous.data):
-                            box.label(text="Above input: cannot restore removed detail", icon="ERROR")
-                    except generation.GenerationError as error:
-                        box.label(text=str(error), icon="ERROR")
+                details = None
+                try:
+                    details = _level_details(entry, selected)
+                    requested = details["target_triangles"]
+                    label = "Approx. next target" if details["modifiers"] else "Next target"
+                    box.label(text=f"{label}: {requested:,} tri (before guards)")
+                    box.label(text=f"{selected.remaining_percent:.3g}% × {details['basis_triangles']:,} tri ({basis})")
+                    box.label(text=f"Input: LOD{level - 1}, {details['input_triangles']:,} tri")
+                    if details["actual_triangles"] is not None:
+                        box.separator()
+                        box.label(text=f"Current mesh: {details['actual_triangles']:,} tri")
+                        box.label(text=f"Actual: {details['actual_lod0_percent']:.2f}% of LOD0")
+                        box.label(text=f"Actual: {details['actual_previous_percent']:.2f}% of LOD{level - 1}")
+                    if details["modifiers"]:
+                        box.label(text="Editable counts; evaluated counts on confirmation")
+                    elif requested > details["input_triangles"]:
+                        box.label(text="Above input: no upsampling / restored detail", icon="ERROR")
+                except generation.GenerationError as error:
+                    box.label(text=str(error), icon="ERROR")
                 if root:
                     row = box.row()
                     row.enabled = bool(previous and _level_object(entry, level) and selected.remaining_percent > 0)
@@ -643,7 +738,18 @@ class LODGEN_PT_MainPanel(Panel):
                     box.label(text="Only this level · confirmation required")
                 else:
                     box.label(text="Planned · applied when creating the set")
-                box.label(text="Protection may keep extra triangles")
+                box.label(text="Changing targets does not rebuild meshes")
+                report = details["report"] if details else {}
+                if type(report.get("requested_triangles")) is int and type(report.get("actual_triangles")) is int:
+                    box.separator()
+                    box.label(text=f"Last build: {report['requested_triangles']:,} → {report['actual_triangles']:,} tri")
+                    if report.get("limited"):
+                        warning = box.column(align=True)
+                        warning.alert = True
+                        for line in textwrap.wrap(report.get("reason") or "Budget limited by protection", width=42):
+                            warning.label(text=line)
+                else:
+                    box.label(text="Protection may keep extra triangles")
             elif selected and selected.level == 0:
                 box.label(text="LOD0 · 100% snapshot", icon="LOCKED")
                 box.label(text="No reduction or rebuild on this level")

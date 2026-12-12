@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import json
 import math
+import struct
 
 
 @dataclass(frozen=True)
@@ -13,9 +14,9 @@ class Budget:
     def validate(self):
         if (
             isinstance(self.ratio, bool) or not isinstance(self.ratio, (int, float))
-            or not math.isfinite(self.ratio) or not 0 < self.ratio <= 1
+            or not math.isfinite(self.ratio) or self.ratio <= 0
         ):
-            raise ValueError("The ratio must be greater than zero and at most one")
+            raise ValueError("The budget ratio must be finite and greater than zero")
         if not isinstance(self.from_lod0, bool):
             raise ValueError("Choose whether the budget is relative to LOD0")
         return self
@@ -41,7 +42,7 @@ class Budget:
 
 
 def convert(ratios, *, to_lod0):
-    """Preserve nominal cumulative targets, without rounding/clamping a schedule."""
+    """Convert a planned chain without existing meshes or guarded input counts."""
     result = []
     previous = 1.0
     for ratio in ratios:
@@ -50,11 +51,23 @@ def convert(ratios, *, to_lod0):
             previous *= ratio
             result.append(previous)
         else:
-            if ratio > previous + 1e-7:
-                raise ValueError(
-                    "Increasing LOD0 targets cannot be converted to ratios of at most 100%; "
-                    "lower the later target first"
-                )
-            result.append(min(1.0, ratio / previous))
+            result.append(ratio / previous)
             previous = ratio
     return result
+
+
+def convert_percent(percent, old_basis, new_basis):
+    """Preserve an existing input's integer target through Blender's float32 UI."""
+    if old_basis < 1 or new_basis < 1:
+        raise ValueError("Budget conversion needs non-empty input meshes")
+    Budget(percent / 100).validate()
+    if old_basis == new_basis:
+        return percent
+    target = max(1, int(old_basis * (percent / 100)))
+    candidate = struct.unpack("f", struct.pack("f", target * 100 / new_basis))[0]
+    if max(1, int(new_basis * (candidate / 100))) < target:
+        # A rounded-down UI fraction would accidentally request one triangle
+        # less. Move up one float32 ULP, not an arbitrary percentage/epsilon.
+        bits = struct.unpack("I", struct.pack("f", candidate))[0]
+        candidate = struct.unpack("f", struct.pack("I", bits + 1))[0]
+    return candidate

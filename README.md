@@ -11,7 +11,7 @@ the minimum version in the manifest is not a claim that every newer version is s
 Create independent editable LOD snapshots using Blender's built-in Decimate modifier.
 
 > [!WARNING]
-> Version 0.4.1 targets **static meshes**, not automatic retopology or export.
+> Version 0.4.2 targets **static meshes**, not automatic retopology or export.
 > Creation never overwrites existing sets. A separate rebuild action can replace one derived mesh
 > only after confirmation; Source, LOD0 and other levels are protected.
 > Profiles do not infer wood/metal roles from names and do not guarantee the full silhouette or holes.
@@ -69,39 +69,52 @@ The fork refuses registration if LODGen's Scene properties are already present.
 1. In **Object Mode**, select visible static source meshes.
 2. Click **Add Selected Meshes** in **3D View → Sidebar → Create → LODGen**.
 3. Set **Levels (Including LOD0)** and **Default New-Level Ratio**; defaults are `3` and `0.5`.
-4. Select each planned LOD in the level list and edit **Remaining (%)** as needed.
+4. Select each planned LOD in the level list and edit **Target (%)** as needed.
 5. Click **Create New LOD Sets**.
 6. Select a source entry, then a **Source / LOD0 / LOD1 / …** row to preview/select it in the viewport.
 
 ### Level list and triangle budgets
 
 The level list replaces the grid of preview buttons and the separate target-LOD number.
-The selected derived row exposes its own **Remaining (%)** and **Rebuild Selected LOD…** action.
+The selected derived row exposes its own **Target (%)** and **Rebuild Selected LOD…** action.
 Source and LOD0 are protected and have no rebuild button. Planned rows have no viewport object yet.
 Selection only changes preview/selection in Object Mode, never geometry or render flags.
 Excluded/locked targets and Edit Mode are reported without forcibly enabling collections or switching modes.
 
-**Remaining (%)** means the target fraction of triangles, not vertex-group protection weights:
+**Target (%)** is the requested triangle budget, **not the current mesh's measured percentage**
+and not vertex-group protection weights:
 
 | Budget mode | LOD1 | LOD2 | LOD3 | Nominal fractions of LOD0 |
 |---|---:|---:|---:|---|
-| Previous level (unchecked) | 50% | 50% | 50% | 50% / 25% / 12.5% |
-| **Budgets Relative to LOD0** (checked) | 50% | 25% | 12.5% | 50% / 25% / 12.5% |
+| **Relative Budget checked**: previous LOD | 50% | 50% | 25% | 50% / 25% / 6.25% |
+| **Relative Budget unchecked**: absolute LOD0 | 50% | 25% | 6.25% | 50% / 25% / 6.25% |
 
-Switching the checkbox converts the **nominal cumulative schedule**, not meshes.
+For a new planned chain, switching the checkbox converts the nominal cumulative schedule.
+For an **existing set**, it instead preserves each next single-level rebuild's triangle target using
+the **actual current input counts**, including supported modifiers. It does not multiply percentages
+as if every previous reduction had achieved its requested budget.
+For example, with LOD0 = 28,000 and current LOD1 = 18,000, 50% of LOD1 requests 9,000 triangles:
+the equivalent absolute budget is about 32.14% of LOD0, not 25%.
+The float32 UI conversion avoids dropping an integer target by one triangle due to rounding.
 Custom percentages are retained when changing the default new-level ratio; existing sets are not reseeded.
-Protection, manual edits and modifier evaluation can change actual input counts, so the two modes
-need not produce identical targets on a guarded/edited chain. The absolute mode uses the actual LOD0 snapshot,
+Switching only converts settings: no mesh is rebuilt. The absolute mode uses the actual LOD0 snapshot,
 not the current Source or old creation statistics. It **does not** change the geometry input:
 LOD2 still reduces the current LOD1, preserving that level's hand edits.
+Existing files retain their stored budget meaning; the internal `from_lod0` API is unchanged.
 
-If an absolute target exceeds the available previous LOD, the add-on keeps a separate full copy of that input
+If a target exceeds the available previous LOD, the add-on keeps a separate full copy of that input
 and reports the shortfall; it never upsamples or silently reconstructs from LOD0.
-Increasing absolute schedules cannot be converted to relative ratios above 100%; lower the later target first.
+Conversion can legitimately produce **more than 100%**, for example when converting an absolute
+target larger than the current previous mesh. This no longer makes the checkbox snap back.
+The field has a 100% soft limit, not a clamp that silently changes the requested target.
 Protection can exceed a lower budget; planar simplification can undershoot it. Percentages are not exact quotas.
 
-List counts come from the **current editable mesh**, including hand edits, not stored creation counts.
-Objects with modifiers are marked; the confirmation dialog shows evaluated input/baseline counts.
+The list shows **current editable triangles and actual percentage**, in the selected budget basis.
+The selected row separately shows **Next target**, **Current mesh**, actual fractions of LOD0 and the previous LOD,
+and the **last build's requested/actual counts and limitation reason**. A 7,000-triangle target is not relabeled
+as 25% achieved if protection actually kept 18,000 triangles.
+Objects with modifiers are marked; draw-time counts/percentages are mesh-only estimates,
+while conversion and confirmation evaluate the actual supported input modifiers.
 **Refresh Level List** reads externally added/removed owned levels without replacing meshes or existing settings.
 Legacy sets import their saved rebuild ratio/reduction request where available, otherwise the new-level default.
 No old set is automatically rebuilt or adopted by name.
@@ -185,7 +198,7 @@ Use **Source** to return to the original before editing it.
 ### Rebuild one derived level
 
 1. Select the source entry in the list. The original source may remain hidden while previewing a LOD.
-2. Select an existing **LOD1 or higher** in the level list; set its **Remaining (%)**, budget basis and source recipe.
+2. Select an existing **LOD1 or higher** in the level list; set its **Target (%)**, budget basis and source recipe.
 3. Click **Rebuild Selected LOD…**, review the input, budget basis and requested/current triangle counts, check
    **Discard mesh edits on this LOD**, and confirm.
 
@@ -239,11 +252,11 @@ Create a `dist/` directory if it does not exist, then use Blender's own extensio
 ```shell
 blender --background --factory-startup --command extension validate .
 blender --background --factory-startup --command extension build --source-dir . --output-dir dist
-blender --background --factory-startup --command extension validate dist/lod_gen-0.4.1.zip
-blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/check_package.py -- dist/lod_gen-0.4.1.zip --register --tests
+blender --background --factory-startup --command extension validate dist/lod_gen-0.4.2.zip
+blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/check_package.py -- dist/lod_gen-0.4.2.zip --register --tests
 ```
 
-Replace `0.4.1` with the version in `blender_manifest.toml` when it changes.
+Replace `0.4.2` with the version in `blender_manifest.toml` when it changes.
 NumPy is provided by the supported Blender distribution; the extension does not download dependencies.
 The `[build].paths` list controls the package contents; add new runtime modules/assets there.
 The installer excludes repository metadata, CI scripts and build output.
@@ -269,8 +282,8 @@ For a new release, update the version in `blender_manifest.toml` (and the legacy
 in `__init__.py` while it remains), then commit and push those changes before tagging. For example:
 
 ```shell
-git tag v0.4.2
-git push origin v0.4.2
+git tag v0.4.3
+git push origin v0.4.3
 ```
 
 If GitHub has disabled workflows in the fork, enable them in its **Actions** tab first.

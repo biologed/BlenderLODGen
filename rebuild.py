@@ -155,8 +155,8 @@ def _preflight(context, source, level, ratio):
         raise g.GenerationError("Switch to Object Mode before rebuilding a level")
     if isinstance(level, bool) or not isinstance(level, int) or level < 1:
         raise g.GenerationError("Only derived levels LOD1 and above can be rebuilt; Source/LOD0 are protected")
-    if not math.isfinite(ratio) or not 0 < ratio <= 1:
-        raise g.GenerationError("The ratio must be greater than zero and at most one")
+    if not math.isfinite(ratio) or ratio <= 0:
+        raise g.GenerationError("The budget ratio must be finite and greater than zero")
     if source is None:
         raise g.GenerationError("Select an existing source entry")
     roots = g.source_sets(context.scene, source)

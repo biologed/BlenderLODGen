@@ -54,7 +54,7 @@ class BudgetTests(SceneTestCase):
         before = inventory(), context_record(), source_record(first), source_record(second)
         invalid = (
             None, [], [b.Budget()], [b.Budget(), b.Budget(0)], [b.Budget(), b.Budget(float("nan"))],
-            [b.Budget(), b.Budget(1.1)], [b.Budget(), b.Budget(True)],
+            [b.Budget(), b.Budget(float("inf"))], [b.Budget(), b.Budget(True)],
             [b.Budget(), b.Budget(0.5, "LOD0")], [b.Budget(), 0.5],
         )
         for schedule in invalid:
@@ -102,6 +102,16 @@ class BudgetTests(SceneTestCase):
         self.assertTrue(result.limited)
         self.assertEqual(result.requested_triangles, 960)
         self.assertEqual(previous, source_record(levels[1]))
+        self.assertEqual(mesh_record(levels[1].data), mesh_record(levels[2].data))
+
+    def test_relative_target_above_100_percent_never_upsamples(self):
+        source = self.sphere(subdivisions=4)
+        _, _, levels = self.generate(source)
+        plan = r.prepare(bpy.context, source, 2, 1.5)
+        self.assertEqual(plan.requested_triangles, 960)
+        result = r.rebuild(bpy.context, source, 2, 1.5, confirmed=True, token=plan.token)
+        self.assertTrue(result.limited)
+        self.assertIn("without upsampling", result.reason)
         self.assertEqual(mesh_record(levels[1].data), mesh_record(levels[2].data))
 
     def test_basis_and_lod0_edits_invalidate_absolute_confirmation(self):
@@ -173,10 +183,10 @@ class LevelListTests(SceneTestCase):
         before = inventory(), context_record(), source_record(source)
         for row, percent in zip(list(entry.levels)[2:], [60, 40, 25]):
             row.remaining_percent = percent
-        entry.from_lod0 = True
+        entry.relative_budget = False
         for row, percent in zip(list(entry.levels)[2:], [60, 24, 6]):
             self.assertAlmostEqual(row.remaining_percent, percent, places=5)
-        entry.from_lod0 = False
+        entry.relative_budget = True
         for row, percent in zip(list(entry.levels)[2:], [60, 40, 25]):
             self.assertAlmostEqual(row.remaining_percent, percent, places=5)
         entry.level_index = 4  # Still planned: no object to reveal.
@@ -197,7 +207,7 @@ class LevelListTests(SceneTestCase):
     def test_default_absolute_display_and_individual_budget_creation(self):
         source = self.sphere(subdivisions=4)
         entry = self.add_entry(source)
-        entry.from_lod0 = True
+        entry.relative_budget = False
         self.assertEqual([row.remaining_percent for row in list(entry.levels)[2:]], [50, 25, 12.5])
         entry.levels[3].remaining_percent = 20
         self.assertEqual(bpy.ops.lodgen.generate_lods(), {"FINISHED"})
@@ -217,15 +227,107 @@ class LevelListTests(SceneTestCase):
         self.assertEqual([row.remaining_percent for row in entry.levels], saved)
         self.assertEqual(len(entry.levels), 5)
 
-    def test_increasing_absolute_schedule_conversion_is_refused_not_clamped(self):
+    def test_increasing_planned_schedule_does_not_make_the_checkbox_snap_back(self):
         entry = self.add_entry(self.sphere())
-        entry.from_lod0 = True
+        entry.relative_budget = False
         entry.levels[3].remaining_percent = 75
-        before = [row.remaining_percent for row in entry.levels]
-        entry.from_lod0 = False
+        entry.relative_budget = True
+        self.assertTrue(entry.relative_budget)
+        self.assertEqual(entry.levels[3].remaining_percent, 150)
+        self.assertFalse(entry.ui_message)
+
+    def test_relative_checkbox_direction_and_legacy_storage_are_consistent(self):
+        entry = self.add_entry(self.sphere())
+        self.assertTrue(entry.relative_budget)
+        self.assertFalse(entry.from_lod0)
+        self.assertFalse(entry.is_property_readonly("relative_budget"))
+        self.assertTrue(entry.bl_rna.properties["relative_budget"].default)
+        entry.relative_budget = False
         self.assertTrue(entry.from_lod0)
-        self.assertEqual(before, [row.remaining_percent for row in entry.levels])
-        self.assertIn("cannot be converted", entry.ui_message)
+        entry.relative_budget = True
+        self.assertFalse(entry.from_lod0)
+
+    def test_50_50_25_relative_and_50_25_6_25_absolute_generate_the_same_chain(self):
+        first = self.add_entry(self.sphere("Relative", 5))
+        second = self.add_entry(self.sphere("Absolute", 5))
+        for entry in (first, second):
+            for row, value in zip(list(entry.levels)[2:], [50, 50, 25]):
+                row.remaining_percent = value
+        second.relative_budget = False
+        self.assertEqual([row.remaining_percent for row in list(second.levels)[2:]], [50, 25, 6.25])
+        self.assertEqual(bpy.ops.lodgen.generate_lods(), {"FINISHED"})
+        for entry in (first, second):
+            root = g.source_sets(bpy.context.scene, entry.object_ref)[0]
+            self.assertEqual(list(root[g.TRIANGLES_KEY]), [5120, 2560, 1280, 320])
+
+    def test_existing_chain_conversion_preserves_targets_using_actual_inputs(self):
+        source, root, levels = self.generate(self.sphere(subdivisions=4), count=4, ratio=0.75)
+        entry = self.add_entry(source)
+        for row, value in zip(list(entry.levels)[2:], [50, 50, 25]):
+            row.remaining_percent = value
+        targets = [ui._level_details(entry, row)["target_triangles"] for row in list(entry.levels)[2:]]
+        before = inventory(), context_record(), [source_record(obj) for obj in [source] + levels]
+        self.assertEqual(targets, [640, 480, 180])
+        entry.relative_budget = False
+        self.assertEqual([row.remaining_percent for row in list(entry.levels)[2:]], [50, 37.5, 14.0625])
+        self.assertEqual(targets, [ui._level_details(entry, row)["target_triangles"] for row in list(entry.levels)[2:]])
+        entry.relative_budget = True
+        self.assertEqual([row.remaining_percent for row in list(entry.levels)[2:]], [50, 50, 25])
+        self.assertEqual(before, (inventory(), context_record(), [source_record(obj) for obj in [source] + levels]))
+
+    def test_nonmonotonic_existing_targets_do_not_lock_the_relative_checkbox(self):
+        source, _, levels = self.generate(self.sphere(subdivisions=4), count=4)
+        entry = self.add_entry(source)
+        entry.relative_budget = False
+        entry.levels[4].remaining_percent = 75
+        targets = [ui._level_details(entry, row)["target_triangles"] for row in list(entry.levels)[2:]]
+        entry.ui_message = "Increasing LOD0 targets cannot be converted to ratios of at most 100%"
+        entry.relative_budget = True
+        self.assertTrue(entry.relative_budget)
+        self.assertEqual(entry.levels[4].remaining_percent, 300)
+        self.assertFalse(entry.ui_message)
+        self.assertEqual(targets, [ui._level_details(entry, row)["target_triangles"] for row in list(entry.levels)[2:]])
+
+    def test_repeated_mode_switches_do_not_drift_integer_targets_on_odd_inputs(self):
+        source, _, _ = self.generate(self.sphere(subdivisions=4), count=4, ratio=0.7)
+        entry = self.add_entry(source)
+        for row, value in zip(list(entry.levels)[2:], [50, 33.333, 25]):
+            row.remaining_percent = value
+        targets = [ui._level_details(entry, row)["target_triangles"] for row in list(entry.levels)[2:]]
+        for _ in range(20):
+            entry.relative_budget = not entry.relative_budget
+            self.assertEqual(targets, [ui._level_details(entry, row)["target_triangles"] for row in list(entry.levels)[2:]])
+
+    def test_mode_switch_evaluates_actual_modifier_inputs_without_touching_them(self):
+        source, _, levels = self.generate(self.sphere(subdivisions=4), count=4)
+        levels[1].modifiers.new("Hand subdivision", "SUBSURF").levels = 1
+        entry = self.add_entry(source)
+        entry.levels[3].remaining_percent = 25
+        before = inventory(), context_record(), [source_record(obj) for obj in [source] + levels]
+        # 640 triangles -> Catmull-Clark 3840; 25% of that is 960,
+        # i.e. 75% of the actual 1280-triangle LOD0.
+        entry.relative_budget = False
+        self.assertEqual(entry.levels[3].remaining_percent, 75)
+        entry.relative_budget = True
+        self.assertEqual(entry.levels[3].remaining_percent, 25)
+        self.assertEqual(before, (inventory(), context_record(), [source_record(obj) for obj in [source] + levels]))
+
+    def test_actual_mesh_percentages_are_not_mislabeled_as_target_percentages(self):
+        source, _, levels = self.generate(self.sphere(subdivisions=4), count=4, ratio=0.75)
+        entry = self.add_entry(source)
+        entry.levels[3].remaining_percent = 50
+        report = json.loads(levels[2][g.REDUCTION_KEY])
+        report.update(requested_triangles=300, limited=True, reason="a component exceeded the oriented-bounds tolerance")
+        levels[2][g.REDUCTION_KEY] = json.dumps(report)
+        before = inventory(), context_record(), [source_record(obj) for obj in levels]
+        details = ui._level_details(entry, entry.levels[3])
+        self.assertEqual(details["target_triangles"], 480)
+        self.assertEqual(details["actual_triangles"], 720)
+        self.assertEqual(details["actual_lod0_percent"], 56.25)
+        self.assertEqual(details["actual_previous_percent"], 75)
+        self.assertEqual(details["report"]["requested_triangles"], 300)
+        self.assertTrue(details["report"]["limited"])
+        self.assertEqual(before, (inventory(), context_record(), [source_record(obj) for obj in levels]))
 
     def test_list_selection_previews_every_level_and_keeps_render_flags(self):
         source, root, levels = self.generate(self.sphere(), count=4)
@@ -317,6 +419,7 @@ class LevelListTests(SceneTestCase):
         )
         entry = self.add_entry(source)
         self.assertTrue(entry.from_lod0)
+        self.assertFalse(entry.relative_budget)
         self.assertEqual([row.remaining_percent for row in list(entry.levels)[2:]], [50, 25, 12.5])
         entry.levels[4].remaining_percent = 10
         self.assertEqual(bpy.ops.lodgen.refresh_levels(), {"FINISHED"})
