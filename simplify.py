@@ -6,7 +6,7 @@ import math
 import uuid
 
 import numpy as np
-from . import appearance
+from . import appearance, far
 
 
 PROFILES = (
@@ -29,11 +29,14 @@ class Settings:
     planar_angle: float = math.radians(1)
     bounds_error: float = 0.05
     surface_transfer: bool = True
+    far_error: float = 0.0
 
     def encoded(self):
         values = {"profile": self.profile, "protected_group": self.protected_group,
                   "surface_transfer": self.surface_transfer}
-        if self.profile != "GENERAL":
+        if self.far_error:
+            values["far_error"] = float(np.float32(self.far_error))
+        if self.profile != "GENERAL" or self.far_error:
             values["bounds_error"] = float(np.float32(self.bounds_error))
         if self.profile == "HARD_SURFACE":
             values["planar_angle"] = float(np.float32(self.planar_angle))
@@ -56,6 +59,8 @@ class Report:
     appearance_vertices: int = 0
     appearance_transferred: bool = False
     appearance_unhandled: tuple = ()
+    straightened_parts: int = 0
+    bend_triangles_saved: int = 0
 
     def encoded(self):
         return json.dumps(asdict(self), sort_keys=True)
@@ -68,6 +73,11 @@ def validate(settings, obj):
         raise ReductionError("Planar angle must be between 0 and 15 degrees")
     if not math.isfinite(settings.bounds_error) or not 0 <= settings.bounds_error <= 0.25:
         raise ReductionError("Component bounds error must be between 0% and 25%")
+    if (
+        isinstance(settings.far_error, bool) or not isinstance(settings.far_error, (float, int))
+        or not math.isfinite(settings.far_error) or not 0 <= settings.far_error <= 0.05 + 1e-8
+    ):
+        raise ReductionError("Far bend error must be between 0% and 5%")
     if not isinstance(settings.protected_group, str):
         raise ReductionError("Protection group must be a vertex-group name")
     if not isinstance(settings.surface_transfer, bool):
@@ -88,7 +98,7 @@ def validate(settings, obj):
         settings.profile, settings.protected_group,
         float(np.float32(min(settings.planar_angle, math.radians(15)))),
         float(np.float32(settings.bounds_error)),
-        settings.surface_transfer,
+        settings.surface_transfer, float(np.float32(settings.far_error)),
     )
 
 
@@ -131,7 +141,7 @@ class _Guard:
         self.settings = settings
         self.positions = _positions(mesh)
         self.parts, self.rendered = _parts(mesh)
-        self.guard_parts = settings.profile != "GENERAL"
+        self.guard_parts = settings.profile != "GENERAL" or bool(settings.far_error)
         self.anchors = {}
         if settings.protected_group:
             index = template.vertex_groups[settings.protected_group].index
@@ -159,10 +169,11 @@ class _Guard:
         suffix = uuid.uuid4().hex
         self.component_tag = f"__lodgen_parts_{suffix}" if self.guard_parts else ""
         self.anchor_tag = f"__lodgen_pins_{suffix}" if self.anchors else ""
+        self.side_tag = ""
 
     @property
     def names(self):
-        return [name for name in (self.component_tag, self.anchor_tag) if name]
+        return [name for name in (self.component_tag, self.anchor_tag, self.side_tag) if name]
 
     def stamp(self, mesh):
         # Adding a layer can invalidate earlier RNA attribute handles.
@@ -181,7 +192,7 @@ class _Guard:
                 "value", [index + 1 if index + 1 in self.anchors else 0 for index in range(len(mesh.vertices))]
             )
 
-    def check(self, mesh):
+    def check(self, mesh, *, check_bounds=True):
         self.out_of_bounds.clear()
         parts, rendered = _parts(mesh)
         if self.anchor_tag:
@@ -214,6 +225,8 @@ class _Guard:
                 mapped[label] = indices
             if mapped.keys() != self.bounds.keys():
                 return "a rendered component disappeared"
+            if not check_bounds:
+                return ""
             positions = _positions(mesh)
             for label, indices in mapped.items():
                 center, axes, lower, upper = self.bounds[label]
@@ -298,11 +311,48 @@ def reduce(
     guard.stamp(working_mesh)
     if surface:
         surface.stamp(working_mesh)
+    straightened = saved = 0
+    if settings.far_error and requested < input_count:
+        shape, tips, straightened = far.straighten(working_mesh, template, guard, surface, staging)
+        if shape is not None:
+            staging.discard_mesh(working_mesh)
+            if own_surface and surface:
+                surface.strip(shape)
+            shape_count = _triangles(shape)
+            saved = input_count - shape_count
+            if shape_count <= requested:
+                return shape, Report(
+                    settings.profile, input_count, requested, shape_count, guard.user_anchor_count,
+                    len(guard.parts), 0, False, False, "",
+                    tuple(channel.name for channel in surface.channels) if surface else (),
+                    len(locked), bool(surface and any(ch.uv for ch in surface.channels)),
+                    surface.unhandled if surface else (), straightened, saved,
+                )
+            # Collapse measures against the accepted straightened shape. Its
+            # UVs and colors are now the local reference. Keep the original
+            # LOD0 reference separate until the creation batch retires it.
+            working_mesh = shape
+            if surface:
+                try:
+                    surface = appearance.Reference(shape, template)
+                except appearance.TransferError as error:
+                    raise ReductionError(str(error)) from error
+                own_surface = True
+                locked = surface.locked_vertices(shape)
+                surface.stamp(shape)
+            guard = _Guard(shape, template, settings, locked_vertices=locked + tips)
+            guard.stamp(shape)
+            if not surface or not surface.channels:
+                # With no appearance transfer there is no face provenance to
+                # reuse for the winding check after Collapse.
+                side = shape.attributes.new(name="__lodgen_side_" + uuid.uuid4().hex, type="INT", domain="FACE")
+                side.data.foreach_set("value", list(range(len(shape.polygons))))
+                guard.side_tag = side.name
     working = staging.copy_object(template, working_mesh, collection, "__LODGen_reduce__")
     working.hide_viewport = False
     planar_applied = False
     reason = ""
-    if settings.profile == "HARD_SURFACE" and settings.planar_angle > 0 and not locked:
+    if settings.profile == "HARD_SURFACE" and settings.planar_angle > 0 and not locked and not straightened:
         modifier = working.modifiers.new("LODGen planar pre-pass", "DECIMATE")
         modifier.decimate_type = "DISSOLVE"
         modifier.angle_limit = settings.planar_angle
@@ -344,7 +394,7 @@ def reduce(
         # Invert influence: weight 1 cannot participate in edge collapses.
         modifier.invert_vertex_group = True
         modifier.vertex_group_factor = 1.0
-        if locked:
+        if locked or straightened:
             pin_vertices([])
         elif settings.protected_group:
             modifier.vertex_group = settings.protected_group
@@ -366,6 +416,8 @@ def reduce(
                 break
             try:
                 candidate_transferred = surface.transfer(candidate) if surface else False
+                if straightened:
+                    failure = far.check_collapse(working_mesh, candidate, guard, surface)
             except appearance.TransferError as error:
                 failure = str(error) or "appearance transfer failed"
         if not failure:
@@ -393,9 +445,21 @@ def reduce(
                 trial_ratio = (count + cost) / base_count
         elif accepted is not None:
             break
+        elif straightened and attempts == 1 and requested < input_count // 2 < base_count:
+            # A very low budget can hit the fixed-vertex floor repeatedly.
+            # Try a half-input fallback while there are still enough trials
+            # to identify and lock local outliers at that budget.
+            trial_ratio = (input_count // 2) / base_count
+            tighter_ratio = (min(count, input_count // 2) / base_count + trial_ratio) / 2
         else:
             tighter_ratio = None
             trial_ratio = (trial_ratio + 1.0) * 0.5
+    if accepted is None and straightened:
+        # A failed Collapse must not throw away the checked bend reduction.
+        accepted = working_mesh.copy()
+        staging.meshes.append(accepted)
+        accepted.use_fake_user = False
+        transferred = bool(surface and any(ch.uv for ch in surface.channels))
     if accepted is not None and auto_group:
         clean = staging.copy_object(working, accepted, collection, "__LODGen_fixed_clean__")
         clean.vertex_groups.remove(clean.vertex_groups[auto_group])
@@ -423,5 +487,5 @@ def reduce(
         limited, reason if reason else ("protected topology or Blender's minimum mesh size" if limited else ""),
         tuple(channel.name for channel in surface.channels) if surface else (),
         len(locked), transferred,
-        surface.unhandled if surface else (),
+        surface.unhandled if surface else (), straightened, saved,
     )

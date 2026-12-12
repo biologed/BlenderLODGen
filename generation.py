@@ -3,6 +3,7 @@
 import math
 import uuid
 from array import array
+from dataclasses import replace
 
 import bpy
 from . import simplify
@@ -231,6 +232,7 @@ def _reduce_mesh(
 
 def generate(
     context, sources, ratio=0.5, count=3, *, settings_by_source=None, budgets_by_source=None,
+    far_errors_by_source=None,
 ):
     """All-or-nothing creation; sources, context and previous results stay intact."""
     sources = _preflight(context, list(sources), ratio, count)
@@ -240,7 +242,13 @@ def generate(
         ) for source in sources
     }
     schedules = {}
+    overrides = {}
     for source in sources:
+        errors = (far_errors_by_source or {}).get(source, {})
+        if not isinstance(errors, dict) or any(type(level) is not int or not 1 <= level < count for level in errors):
+            raise GenerationError("Far LOD settings must refer to a derived level in this set")
+        for level, error in errors.items():
+            overrides[source, level] = _validate_settings(replace(recipes[source], far_error=error), source)
         try:
             schedule = tuple(
                 (budgets_by_source or {}).get(source, [budgets.Budget(ratio)] * (count - 1))
@@ -272,21 +280,23 @@ def generate(
             previous_mesh = None
             surface = None
             for level in range(count):
+                settings = overrides.get((source, level), recipes[source])
                 report = None
                 if level == 0:
+                    settings = replace(settings, far_error=0)
                     mesh = _evaluated_mesh(context, source, staging)
                 else:
                     budget = schedules[source][level - 1]
                     input_count = counts[-1]
                     requested = budget.requested(input_count, counts[0])
-                    if level == 1 and recipes[source].surface_transfer:
+                    if surface is None and settings.surface_transfer:
                         try:
                             surface = appearance.Reference(previous_mesh, source)
                         except appearance.TransferError as error:
                             raise GenerationError(str(error)) from error
                     mesh, report = _reduce_mesh(
                         context, source, previous_mesh, root, staging,
-                        min(1.0, requested / input_count), recipes[source], surface,
+                        min(1.0, requested / input_count), settings, surface,
                         requested_triangles=requested,
                     )
                 triangles = triangle_count(mesh)
@@ -298,7 +308,7 @@ def generate(
                 obj = staging.copy_object(source, mesh, collection, f"{source.name}_LOD{level}")
                 obj[SET_KEY] = set_id
                 obj[LEVEL_KEY] = level
-                obj[RECIPE_KEY] = recipes[source].encoded()
+                obj[RECIPE_KEY] = settings.encoded()
                 if report:
                     obj[REDUCTION_KEY] = report.encoded()
                     obj[BUDGET_KEY] = budget.encoded()
@@ -314,9 +324,12 @@ def generate(
                 objects.append(obj)
                 counts.append(triangles)
                 previous_mesh = mesh
-            if surface:
-                for obj in objects[1:]:
-                    surface.strip(obj.data)
+                if surface and (level == count - 1 or report.straightened_parts):
+                    # A chord can span multiple tiled charts. Subsequent
+                    # levels must sample this result, not a pre-bend face.
+                    for snapshot in objects[1:]:
+                        surface.strip(snapshot.data)
+                    surface = None
             root[TRIANGLES_KEY] = counts
             results.append((source, root, objects))
         staging.committed = True

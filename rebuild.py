@@ -286,6 +286,8 @@ def prepare(context, source, level, ratio=0.5, *, settings=None, from_lod0=False
             [channel.name, channel.field, channel.width, channel.uv, channel.color]
             for channel in appearance.channels_for(mesh, previous)
         ] if settings.surface_transfer else []
+        if settings.far_error and settings.surface_transfer:
+            appearance_schema.append(sorted(appearance.tile_periods(previous).items()))
         # Validate group weights on evaluated data as well as the editable input.
         try:
             guard = simplify._Guard(mesh, previous, settings)

@@ -8,10 +8,10 @@ Older versions, including 4.5, are no longer supported or tested. Future release
 the minimum version in the manifest is not a claim that every newer version is supported.
 
 **LODGen** is a Blender addon designed to simplify Level of Detail (LOD) creation for game assets.
-Create independent editable LOD snapshots using Blender's built-in Decimate modifier.
+Create independent editable LOD snapshots with Blender's Decimate modifier and an optional bend pass for distant levels.
 
 > [!WARNING]
-> Version 0.4.4 targets **static meshes**, not automatic retopology or export.
+> Version 0.5.0 targets **static meshes**, not automatic retopology or export.
 > Creation never overwrites existing sets. A separate rebuild action can replace one derived mesh
 > only after confirmation; Source, LOD0 and other levels are protected.
 > Profiles do not infer wood/metal roles from names and do not guarantee the full silhouette or holes.
@@ -31,7 +31,8 @@ Select source meshes in Object Mode, add them to the list, then create a new LOD
 - Batch creation, with preflight of the entire list before allocating output.
 - Individual triangle budgets per level, relative to the previous LOD or to LOD0.
   Defaults remain `100% → 50% → 25% → 12.5%`.
-- Three levels by default, including LOD0; one to eight levels are supported.
+- Four levels by default in the panel, **LOD0–LOD3**; one to eight levels are supported.
+- **Far LOD · Straighten Bends** removes shallow curvature from long parts. Enabled on LOD3 in new plans.
 - Separate editable meshes, preserving object transforms, parenting, material overrides and data layers.
 - LOD0 uses the viewport-evaluated mesh at the current frame, not render-only modifier settings.
   Source modifiers and source geometry are not applied or edited.
@@ -68,8 +69,8 @@ The fork refuses registration if LODGen's Scene properties are already present.
 
 1. In **Object Mode**, select visible static source meshes.
 2. Click **Add Selected Meshes** in **3D View → Sidebar → Create → LODGen**.
-3. Set **Levels (Including LOD0)** and **Default New-Level Ratio**; defaults are `3` and `0.5`.
-4. Select each planned LOD in the level list and edit **Target (%)** as needed.
+3. Set **Levels (Including LOD0)** and **Default New-Level Ratio**; defaults are `4` and `0.5`.
+4. Select each planned LOD to adjust **Target (%)** and choose where **Far LOD** applies.
 5. Click **Create New LOD Sets**.
 6. Select a source entry, then a **Source / LOD0 / LOD1 / …** row to preview/select it in the viewport.
 
@@ -112,7 +113,7 @@ and reports the shortfall; it never upsamples or silently reconstructs from LOD0
 Conversion can legitimately produce **more than 100%**, for example when converting an absolute
 target larger than the current previous mesh. This no longer makes the checkbox snap back.
 The field has a 100% soft limit, not a clamp that silently changes the requested target.
-Protection can exceed a lower budget; planar simplification can undershoot it. Percentages are not exact quotas.
+Protection can exceed a lower budget; planar simplification or straightening can undershoot it. Percentages are not exact quotas.
 
 The list shows **current editable triangles and actual percentage**, in the selected budget basis.
 The selected row separately shows **Next target**, **Current mesh**, actual fractions of LOD0 and the previous LOD,
@@ -124,8 +125,41 @@ while conversion and confirmation evaluate the actual supported input modifiers.
 Legacy sets import their saved rebuild ratio/reduction request where available, otherwise the new-level default.
 No old set is automatically rebuilt or adopted by name.
 
-The reduction recipe below the selected row is **shared by that source entry**, while percentages are per level.
+The profile, protection group and transfer settings are **shared by that source entry**.
+The target percentage, **Far LOD** switch and **Bend Error (%)** belong to the selected level.
 Changing any setting only affects the next creation or confirmed single-level rebuild.
+
+### Far LOD · Straighten Bends
+
+A typical four-level plan uses LOD0 as the full Source snapshot, LOD1 at **50–60%** to retain small
+features, LOD2 at **50% of LOD1** for the main shapes, and LOD3 for the distant silhouette.
+On the last level, try **Relative Budget → 50%**, **Far LOD · Straighten Bends** and **Bend Error → 3.5%**.
+For an existing set, select the LOD3 row and enable Far explicitly. Review **Rebuild Selected LOD3…**
+and confirm **Replace LOD3** only when ready to replace that mesh. Opening an older file does not opt it in.
+
+The bend pass looks for long, narrow connected parts such as slats or rails, regardless of object or material
+names. It tries to replace shallow curves with straight spans while keeping the ends and fixed vertices.
+It skips unsuitable pieces, including parts open at just one end, and retries without pieces that fail checks.
+It does not delete entire small parts. A fully protected input stays an exact copy.
+
+- **Bend Error (%)** is relative to each part's own length in world space, including object scale.
+  At 3.5%, a six-metre piece allows 21 cm of sampled deviation, a one-metre piece only 3.5 cm.
+  The pass checks vertices, edge midpoints and triangle centres against the opposite surface in both directions.
+  This is a sampled limit on the bend pass, not a continuous distance guarantee for the final mesh.
+- The pass checks material boundaries, creases and face orientation. With transfer enabled it also checks
+  tracked UV winding and scale. Small phase differences across a seam are allowed only on detected repeating
+  UVs with a direct flat **Repeat/Mirror** image link and coordinates spanning more than one tile.
+  Keep transfer on for textured assets. Protect critical joints, painted details or intentional curves explicitly.
+- When straightening succeeds, it replaces the planar pre-pass. If the result is still above target, Collapse
+  works from that checked shape with its ends pinned. **Bounds Error (%)** applies to this subsequent
+  reduction, independently on each axis. Far enables component and bounds guards even with **General**.
+  A rejected Collapse keeps the best checked result. A very low budget can therefore stop above target.
+- The panel reports triangles removed by the bend pass alone. `_lodgen_reduction` also records
+  `straightened_parts`, `bend_triangles_saved`, the final count and any limitation reason.
+
+For example, one test rebuild of a 13,231-triangle pier structure removed 5,906 triangles by straightening
+and 710 more by Collapse, leaving **6,615 triangles** and all 422 connected parts. One curved plank went
+from 28 to 12 triangles. Check the result in Material Preview at the intended viewing distance.
 
 ### Profiles and protected vertices
 
@@ -166,7 +200,7 @@ The add-on makes at most four Collapse attempts. For isolated bounds failures it
 affected components when that costs less than halving the savings across the mesh. It keeps a checked
 fallback with their triangle cost reserved, then retries the tighter budget with those parts fixed.
 The smaller mesh replaces that fallback only if it passes the same geometry and appearance checks.
-If no attempt passes, the add-on keeps a full copy of the input. Temporary locks never paint the user's
+If no attempt passes, the add-on keeps the checked bend result or a full copy of the input. Temporary locks never paint the user's
 group. A fully fixed input is copied exactly; the dialog identifies it before replacement.
 
 For example, **75% of a 17,345-triangle LOD1** requests 13,008 triangles for LOD2. A result of 13,007
@@ -187,8 +221,10 @@ color fields are used. These automatic locks are private; no groups are painted 
 
 Private face provenance keeps transfer inside the original material/UV chart, rather than taking UVs
 from the nearest adjacent board side. Unchanged original corners retain their exact field values.
-Creation references the fixed LOD0 snapshot across the chain; a confirmed rebuild instead references
-its current previous level, including that level's hand edits. Source/LOD0 are not rewrapped, clamped,
+Creation references the fixed LOD0 snapshot until a successful bend pass. A straightened side can span
+several tiled charts, so its checked result becomes the reference for further reduction.
+A confirmed rebuild starts from the current previous level, including that level's hand edits.
+Source/LOD0 are not rewrapped, clamped,
 recolored or changed. Unused legacy UV maps/attributes are retained natively, not silently deleted.
 The planar pre-pass is skipped when automatic painted-boundary locks are needed.
 
@@ -267,18 +303,18 @@ Create a `dist/` directory if it does not exist, then use Blender's own extensio
 ```shell
 blender --background --factory-startup --command extension validate .
 blender --background --factory-startup --command extension build --source-dir . --output-dir dist
-blender --background --factory-startup --command extension validate dist/lod_gen-0.4.4.zip
-blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/check_package.py -- dist/lod_gen-0.4.4.zip --register --tests
+blender --background --factory-startup --command extension validate dist/lod_gen-0.5.0.zip
+blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/check_package.py -- dist/lod_gen-0.5.0.zip --register --tests
 ```
 
-Replace `0.4.4` with the version in `blender_manifest.toml` when it changes.
+Replace `0.5.0` with the version in `blender_manifest.toml` when it changes.
 NumPy is provided by the supported Blender distribution; the extension does not download dependencies.
 The `[build].paths` list controls the package contents; add new runtime modules/assets there.
 The installer excludes repository metadata, CI scripts and build output.
 The check imports the built ZIP from a temporary directory and enables/disables twice through
 Blender's native addon loader (including restricted registration and pending-timer cleanup).
 With `--tests`, it also runs synthetic scenes from `tests/`, covering budgets, data preservation,
-ownership, rollback, context guards, list selection, individual/absolute budgets and single-level rebuild behavior,
+ownership, rollback, context guards, list selection, bend limits, UV seams and single-level rebuild behavior,
 including native Undo/Redo snapshots.
 It never opens or saves a user `.blend` or preferences.
 
@@ -297,8 +333,8 @@ For a new release, update the version in `blender_manifest.toml` (and the legacy
 in `__init__.py` while it remains), then commit and push those changes before tagging. For example:
 
 ```shell
-git tag v0.4.4
-git push origin v0.4.4
+git tag v0.5.0
+git push origin v0.5.0
 ```
 
 If GitHub has disabled workflows in the fork, enable them in its **Actions** tab first.

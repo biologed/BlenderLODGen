@@ -80,6 +80,18 @@ def _saved_budget(obj, default):
     return default
 
 
+def _saved_far_error(obj):
+    if obj is not None:
+        try:
+            recipe = json.loads(obj.get(generation.RECIPE_KEY, "{}"))
+            error = recipe.get("far_error") if isinstance(recipe, dict) else None
+            if type(error) in (float, int) and 0 < error <= 0.05 + 1e-8:
+                return error
+        except (ValueError, TypeError):
+            pass
+    return 0
+
+
 def _sync_levels(entry, *, reset=False):
     """Synchronize UI data only, outside draw; never write a mesh or owned metadata."""
     props = entry.id_data.lodgen_props
@@ -105,6 +117,13 @@ def _sync_levels(entry, *, reset=False):
             row.remaining_percent = 100
             if row.level < 1:
                 continue
+            if root is None:
+                row.far_lod = row.level == 3
+            else:
+                error = _saved_far_error(_level_object(entry, row.level))
+                if error:
+                    row.far_lod = True
+                    row.bend_error_percent = error * 100
             budget = saved[row.level - 1]
             ratio = budget.ratio
             if root is None and entry.from_lod0:
@@ -259,6 +278,14 @@ class LODGenLevel(PropertyGroup):
         update=_percent_changed,
     )
     budget_edited: BoolProperty(default=False, options={"HIDDEN"})
+    far_lod: BoolProperty(
+        name="Far LOD · Straighten Bends", default=False,
+        description="Only this level: simplify shallow bends on long parts before Collapse; may finish below target",
+    )
+    bend_error_percent: FloatProperty(
+        name="Bend Error (%)", default=3.5, min=0.01, max=5, precision=2,
+        description="Maximum sampled surface deviation of the bend pass, as a percentage of each part's length",
+    )
 
 
 class LODGenObject(PropertyGroup):
@@ -293,12 +320,13 @@ class LODGenObject(PropertyGroup):
     )
 
 
-def _entry_settings(entry):
+def _entry_settings(entry, level=None):
     if entry is None:
         return simplify.Settings()
+    row = next((row for row in entry.levels if row.level == level), None)
     return simplify.Settings(
         entry.profile, entry.protected_group, entry.planar_angle, entry.bounds_error_percent / 100,
-        entry.surface_transfer,
+        entry.surface_transfer, row.bend_error_percent / 100 if row and row.far_lod else 0,
     )
 
 
@@ -315,7 +343,7 @@ class LODGenProperties(PropertyGroup):
     iterations: IntProperty(
         name="Levels (Including LOD0)",
         description="Create this many editable snapshots; existing sets are never overwritten",
-        default=3,
+        default=4,
         min=1,
         max=generation.MAX_LEVELS,
         update=_count_changed,
@@ -398,7 +426,7 @@ def _selected_state(context):
         raise generation.GenerationError(f"Show and select LOD{row.level} in the viewport before rebuilding")
     return json.dumps([
         entry.object_ref.as_pointer(), row.level, _level_budget(entry, row).encoded(),
-        _entry_settings(entry).encoded(),
+        _entry_settings(entry, row.level).encoded(),
     ])
 
 
@@ -415,6 +443,8 @@ class LODGEN_UL_LevelList(UIList):
                   active_data, active_propname, index):
         obj = _level_object(data, item.level)
         name = "Source" if item.level == -1 else f"LOD{item.level}"
+        if item.level > 0 and item.far_lod:
+            name += " · Far"
         row = layout.row()
         row.label(text=name, icon="LOCKED" if item.level < 1 else "MESH_DATA")
         if obj and obj.type == "MESH":
@@ -519,6 +549,11 @@ class LODGEN_OT_GenerateLODs(Operator):
                         _level_budget(entry, row) for row in entry.levels if row.level > 0
                     ] for entry in props.objects if entry.object_ref is not None
                 },
+                far_errors_by_source={
+                    entry.object_ref: {
+                        row.level: row.bend_error_percent / 100 for row in entry.levels if row.level > 0 and row.far_lod
+                    } for entry in props.objects if entry.object_ref is not None
+                },
             )
         except generation.GenerationError as error:
             self.report({"WARNING"}, str(error))
@@ -601,7 +636,7 @@ class LODGEN_OT_Rebuild(Operator):
         if opening:
             self.selection_key = key
         elif self.selection_key != key:
-            raise generation.GenerationError("Selection or budget changed; reopen the confirmation dialog")
+            raise generation.GenerationError("Selection or settings changed; reopen the confirmation dialog")
         entry = _active_entry(context)
         row = _active_level(entry)
         # A second float32 round-trip through the operator's ratio would turn
@@ -619,7 +654,7 @@ class LODGEN_OT_Rebuild(Operator):
             level, budget = self._request(context, opening=True)
             plan = rebuilding.prepare(
                 context, _active_source(context), level, budget.ratio,
-                settings=_entry_settings(_active_entry(context)),
+                settings=_entry_settings(_active_entry(context), level),
                 from_lod0=budget.from_lod0,
             )
         except generation.GenerationError as error:
@@ -649,6 +684,9 @@ class LODGEN_OT_Rebuild(Operator):
         layout.label(text=f"Input: LOD{self.level - 1}, {self.input_triangles:,} tri")
         recipe = json.loads(self.recipe_label) if self.recipe_label else {}
         layout.label(text=f"Profile: {recipe.get('profile', 'GENERAL')}")
+        if recipe.get("far_error") and self.requested_triangles < self.input_triangles and not self.all_fixed:
+            layout.label(text=f"Far LOD: bend pass up to {recipe['far_error']:.2%} of part length")
+            layout.label(text="Straightening can finish below the requested target.")
         if recipe.get("protected_group"):
             layout.label(text=f"Fixed vertices: {recipe['protected_group']}")
         basis = "LOD0" if self.from_lod0 else f"LOD{self.level - 1}"
@@ -671,7 +709,7 @@ class LODGEN_OT_Rebuild(Operator):
             result = rebuilding.rebuild(
                 context, _active_source(context), level, budget.ratio,
                 confirmed=self.options.is_invoke or self.confirm_replace, token=self.request_token,
-                settings=_entry_settings(_active_entry(context)),
+                settings=_entry_settings(_active_entry(context), level),
                 from_lod0=budget.from_lod0,
             )
         except generation.GenerationError as error:
@@ -748,6 +786,10 @@ class LODGEN_PT_MainPanel(Panel):
                 level = selected.level
                 box.label(text=f"LOD{level} · next operation")
                 box.prop(selected, "remaining_percent")
+                box.prop(selected, "far_lod")
+                if selected.far_lod:
+                    box.prop(selected, "bend_error_percent")
+                    box.label(text="Of part length · may go below target")
                 basis = "LOD0" if entry.from_lod0 else f"LOD{level - 1}"
                 box.label(text=f"Budget basis: {basis}")
                 previous = _level_object(entry, level - 1)
@@ -783,6 +825,8 @@ class LODGEN_PT_MainPanel(Panel):
                     box.separator()
                     box.label(text=f"Last target: {report['requested_triangles']:,} tri")
                     box.label(text=f"Last result: {report['actual_triangles']:,} tri")
+                    if type(report.get("bend_triangles_saved")) is int and report["bend_triangles_saved"]:
+                        box.label(text=f"Bend pass: −{report['bend_triangles_saved']:,} tri")
                     if report.get("input_triangles") == report["actual_triangles"]:
                         box.label(text=f"No reduction from LOD{level - 1}", icon="INFO")
                     if report.get("limited"):
@@ -806,7 +850,7 @@ class LODGEN_PT_MainPanel(Panel):
                 box.prop(entry, "surface_transfer")
                 if entry.profile == "HARD_SURFACE":
                     box.prop(entry, "planar_angle")
-                if entry.profile != "GENERAL":
+                if entry.profile != "GENERAL" or selected.far_lod:
                     box.prop(entry, "bounds_error_percent")
                 previous = _level_object(entry, selected.level - 1) if selected.level > 0 else None
                 box.prop_search(entry, "protected_group", previous or source, "vertex_groups")

@@ -31,6 +31,8 @@ def _channel(mesh, name, *, uv=False):
     attribute = mesh.attributes.get(name)
     if attribute is None or attribute.domain != "CORNER" or not attribute.data:
         return None
+    if uv and attribute.data_type != "FLOAT2":
+        return None
     props = attribute.data[0].bl_rna.properties
     field = next((name for name in ("vector", "color", "value") if name in props), None)
     if field is None or props[field].type != "FLOAT":
@@ -97,6 +99,42 @@ def channels_for(mesh, template, *, unsupported=None):
     if not any(channel.uv for channel in names.values()) and mesh.uv_layers.active:
         request(mesh.uv_layers.active.name, True)
     return tuple(names[name] for name in sorted(names))
+
+
+def tile_periods(template):
+    """Recognize only direct UV map → repeating image links, never assume an atlas tiles."""
+    periods = {}
+    for index, slot in enumerate(template.material_slots):
+        tree = slot.material.node_tree if slot.material else None
+        if not tree:
+            continue
+        # A second reader of the default UV map can see a different texture
+        # phase. Be conservative with implicit maps and nested shader graphs.
+        if any(
+            node.type == "GROUP"
+            or (node.type == "TEX_COORD" and node.outputs["UV"].is_linked)
+            or (node.type == "UVMAP" and not node.uv_map and node.outputs["UV"].is_linked)
+            or (node.type == "TEX_IMAGE" and not node.inputs["Vector"].is_linked)
+            for node in tree.nodes
+        ):
+            continue
+        uses = defaultdict(set)
+        for node in tree.nodes:
+            if node.type == "ATTRIBUTE":
+                uses[node.attribute_name].add(None)
+            if node.type != "UVMAP" or not node.uv_map:
+                continue
+            for link in node.outputs["UV"].links:
+                image = link.to_node
+                direct = (
+                    image.type == "TEX_IMAGE" and link.to_socket == image.inputs["Vector"]
+                    and image.projection == "FLAT" and image.image and image.image.source != "TILED"
+                )
+                uses[node.uv_map].add(image.extension if direct else None)
+        for name, modes in uses.items():
+            if modes <= {"REPEAT", "MIRROR"}:
+                periods[index, name] = 2 if "MIRROR" in modes else 1
+    return periods
 
 
 class Reference:
@@ -232,8 +270,9 @@ class Reference:
             self._trees[chart] = tree, indices
         return self._trees[chart]
 
-    def transfer(self, mesh):
-        if not self.channels:
+    def transfer(self, mesh, *, uv_only=False):
+        channels = [channel for channel in self.channels if not uv_only or channel.uv]
+        if not channels:
             return False
         attribute = mesh.attributes.get(self.tag)
         if attribute is None or attribute.domain != "FACE":
@@ -271,7 +310,7 @@ class Reference:
         coordinates = np.einsum("nij,nj->ni", self.inverse[source_triangles], relative)
         weights = np.column_stack((1 - coordinates.sum(axis=1), coordinates))
         replacements = []
-        for channel in self.channels:
+        for channel in channels:
             target = _channel(mesh, channel.name, uv=channel.uv)
             if target != channel:
                 raise TransferError(f"Appearance channel {channel.name!r} changed layout")
