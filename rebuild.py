@@ -1,4 +1,4 @@
-"""Explicit single-level rebuilds, bound to a freshly confirmed scene snapshot."""
+"""Single-level operations bound to a freshly confirmed scene snapshot."""
 
 from dataclasses import dataclass
 import hashlib
@@ -51,6 +51,15 @@ class MaterialPlan:
     before: int
     after: int
     vector: bool
+
+
+@dataclass(frozen=True)
+class DeletePlan:
+    token: str
+    target_name: str
+    triangles: int
+    level: int
+    count: int
 
 
 def _plain(value):
@@ -164,13 +173,11 @@ def _object_state(obj):
     }
 
 
-def _preflight(context, source, level, ratio, *, materials_only=False):
+def _owned_target(context, source, level, *, require_faces=False):
     if context.mode != "OBJECT":
-        raise g.GenerationError("Switch to Object Mode before rebuilding a level")
+        raise g.GenerationError("Switch to Object Mode before changing a level")
     if isinstance(level, bool) or not isinstance(level, int) or level < 1:
-        raise g.GenerationError("Only derived levels LOD1 and above can be rebuilt; Source/LOD0 are protected")
-    if not math.isfinite(ratio) or ratio <= 0:
-        raise g.GenerationError("The budget ratio must be finite and greater than zero")
+        raise g.GenerationError("Only derived levels LOD1 and above can be changed; Source/LOD0 are protected")
     if source is None:
         raise g.GenerationError("Select an existing source entry")
     roots = g.source_sets(context.scene, source)
@@ -184,7 +191,7 @@ def _preflight(context, source, level, ratio, *, materials_only=False):
         not isinstance(set_id, str) or not set_id
         or isinstance(count, bool) or not isinstance(count, int)
         or not 1 <= count <= g.MAX_LEVELS or level >= count
-        or counts is None or len(counts) != count
+        or not hasattr(counts, "__len__") or len(counts) != count
         or any(isinstance(value, bool) or not isinstance(value, int) or value < 0 for value in counts)
     ):
         raise g.GenerationError("The LOD set metadata is incomplete or the requested level does not exist")
@@ -194,7 +201,7 @@ def _preflight(context, source, level, ratio, *, materials_only=False):
             collection.library or collection.override_library
             or collection.users - int(collection.use_fake_user) != 1
         ):
-            raise g.GenerationError("Shared, instanced or linked LOD collections cannot be rebuilt")
+            raise g.GenerationError("Shared, instanced or linked LOD collections cannot be changed")
     containing_scenes = [
         scene for scene in bpy.data.scenes if root in set(g._collections(scene.collection))
     ]
@@ -204,11 +211,11 @@ def _preflight(context, source, level, ratio, *, materials_only=False):
     target = g.level_object(root, level)
     if target == source:
         raise g.GenerationError("The Source cannot be used as a derived target")
-    g._validate_static_mesh(target, require_faces=materials_only)
+    g._validate_static_mesh(target, require_faces=require_faces)
     if target.data.library or target.data.override_library:
-        raise g.GenerationError("Linked/override meshes cannot participate in a rebuild")
+        raise g.GenerationError("Linked/override meshes cannot be changed")
     if target.modifiers:
-        raise g.GenerationError("Apply or remove modifiers on the target level before rebuilding it")
+        raise g.GenerationError("Apply or remove modifiers on the target level first")
     if (
         len(target.users_collection) != 1
         or target.users_collection[0] not in collections
@@ -218,8 +225,13 @@ def _preflight(context, source, level, ratio, *, materials_only=False):
     if target.name not in context.view_layer.objects:
         raise g.GenerationError("Enable the target level in the active view layer")
     context.view_layer.update()
-    if materials_only:
-        return root, None, target
+    return root, target
+
+
+def _preflight(context, source, level, ratio):
+    if not math.isfinite(ratio) or ratio <= 0:
+        raise g.GenerationError("The budget ratio must be finite and greater than zero")
+    root, target = _owned_target(context, source, level)
     if materials.KEY in target.data:
         raise g.GenerationError("Restore Original Materials on the target before rebuilding its geometry")
     previous = g.level_object(root, level - 1)
@@ -386,9 +398,119 @@ def _remove_owned_mesh(mesh):
     bpy.data.meshes.remove(mesh)
 
 
+def _cleanup_assets(assets):
+    for ids, collection in zip(assets, (bpy.data.materials, bpy.data.images)):
+        for block in ids:
+            if (not block.users and not block.use_fake_user and not block.asset_data
+                    and not block.library and not block.override_library):
+                collection.remove(block)
+
+
+def _delete_plan(context, source, level):
+    root, target = _owned_target(context, source, level)
+    if context.view_layer.objects.active != target or not target.select_get() or not target.visible_get():
+        raise g.GenerationError(f"Show and select LOD{level} before deleting it")
+    # Check the landing preview before removing the active object.
+    _, objects, _ = g.preview_target(context, source, level - 1)
+    count = root[g.COUNT_KEY]
+    levels = [g.level_object(root, i) for i in range(count)]
+    if len(objects) != count or source in levels or any(obj.type != "MESH" for obj in levels):
+        raise g.GenerationError("The set contains unexpected level references")
+    affected = []
+    for i, obj in enumerate(levels[level:], level):
+        if (obj.library or obj.override_library or obj.asset_data
+                or obj.use_fake_user or obj.users != 1 or len(obj.users_collection) != 1):
+            raise g.GenerationError(f"LOD{i} is shared, pinned or not locally editable")
+        child = obj.users_collection[0]
+        if (child.name not in root.children or child.children or len(child.objects) != 1
+                or child.asset_data or child.use_fake_user or child.keys()):
+            raise g.GenerationError(f"LOD{i} needs a dedicated level collection without other data")
+        mesh = obj.data
+        if (mesh.get(g.MESH_SET_KEY) != root[g.SET_KEY]
+                or type(mesh.get(g.MESH_LEVEL_KEY)) is not int or mesh[g.MESH_LEVEL_KEY] != i
+                or mesh.library or mesh.override_library):
+            raise g.GenerationError(f"Cannot verify ownership of the LOD{i} mesh")
+        if i > level and (mesh.users != 1 or mesh.use_fake_user or mesh.asset_data):
+            raise g.GenerationError(f"Cannot renumber the shared or pinned LOD{i} mesh")
+        affected.append((obj, mesh, child, mesh.users, mesh.use_fake_user))
+    child = target.users_collection[0]
+    # Weak references such as a child's parent need not increment ID.users.
+    refs = bpy.data.user_map(subset=(target, child))
+    if refs[target] - {child, context.scene} or refs[child] - {root, context.scene}:
+        raise g.GenerationError("Another datablock references the selected object or collection")
+    if materials.KEY in target.data:
+        try:
+            materials.inspect(target, materials.Settings())
+        except materials.MaterialError as error:
+            raise g.GenerationError(str(error)) from error
+    token = hashlib.sha256(_json([
+        "delete", context.scene, context.view_layer.as_pointer(), source, root, root[g.SET_KEY],
+        level, list(root[g.TRIANGLES_KEY]), levels, affected, _object_state(target),
+    ])).hexdigest()
+    plan = DeletePlan(token, target.name, g.triangle_count(target.data), level, count)
+    return plan, root, levels
+
+
+def prepare_delete(context, source, level):
+    """Confirm one specific snapshot, including its current hand edits."""
+    return _delete_plan(context, source, level)[0]
+
+
+def _number_levels(root, counts, later, start):
+    root[g.COUNT_KEY] = len(counts)
+    root[g.TRIANGLES_KEY] = counts
+    for number, obj in enumerate(later, start):
+        obj[g.LEVEL_KEY] = number
+        obj.data[g.MESH_LEVEL_KEY] = number
+
+
+def delete_level(context, source, level, *, confirmed=False, token=""):
+    """Delete one owned level. Surviving objects keep their meshes and recipes."""
+    if not confirmed or not token:
+        raise g.GenerationError("Explicit confirmation is required to delete a level")
+    plan, root, levels = _delete_plan(context, source, level)
+    if plan.token != token:
+        raise g.GenerationError("Delete confirmation is stale; reopen the dialog")
+    target = levels[level]
+    mesh, child = target.data, target.users_collection[0]
+    assets = materials.owned_assets(mesh) if materials.KEY in mesh else ([], [])
+    counts = list(root[g.TRIANGLES_KEY])
+    later = levels[level + 1:]
+    try:
+        _number_levels(root, counts[:level] + counts[level + 1:], later, level)
+        # Commit point. No other datablocks are removed before this succeeds.
+        bpy.data.objects.remove(target, do_unlink=True)
+    except Exception:
+        _number_levels(root, counts, later, level + 1)
+        raise
+
+    warnings = []
+    try:
+        bpy.data.collections.remove(child)
+        if _owned_disposable(mesh, root[g.SET_KEY], level):
+            _remove_owned_mesh(mesh)
+            _cleanup_assets(assets)
+        # Names are presentation only. Never infer ownership from a name or
+        # overwrite custom names. Vacate auto-names in ascending order.
+        for i, obj in enumerate(later, level):
+            collection = obj.users_collection[0]
+            if obj.name == f"{source.name}_LOD{i + 1}":
+                obj.name = f"{source.name}_LOD{i}"
+            if collection.name == f"{source.name} — LOD{i + 1}":
+                collection.name = f"{source.name} — LOD{i}"
+    except Exception as error:
+        warnings.append(f"Level cleanup: {error}")
+    try:
+        context.view_layer.update()
+        g.preview(context, source, level - 1)
+    except Exception as error:
+        warnings.append(f"Preview LOD{level - 1}: {error}")
+    return "; ".join(warnings)
+
+
 def prepare_materials(context, source, level, settings):
     """Bind the material-only action to this level's current editable mesh, not its predecessor."""
-    root, _, target = _preflight(context, source, level, 1, materials_only=True)
+    root, target = _owned_target(context, source, level, require_faces=True)
     if not isinstance(settings, materials.Settings):
         raise g.GenerationError("Invalid material settings")
     mesh = target.data
@@ -412,7 +534,7 @@ def update_materials(context, source, level, settings, *, confirmed=False, token
     plan = prepare_materials(context, source, level, settings)
     if plan.token != token:
         raise g.GenerationError("Material confirmation is stale; reopen the dialog")
-    root, _, target = _preflight(context, source, level, 1, materials_only=True)
+    root, target = _owned_target(context, source, level, require_faces=True)
     old = target.data
     active = target.active_material_index
     restoring = settings.mode == "KEEP"
@@ -444,11 +566,7 @@ def update_materials(context, source, level, settings, *, confirmed=False, token
     try:
         if _owned_disposable(old, root[g.SET_KEY], level):
             _remove_owned_mesh(old)
-            for ids, collection in zip(assets, (bpy.data.materials, bpy.data.images)):
-                for block in ids:
-                    if (not block.users and not block.use_fake_user and not block.asset_data
-                            and not block.library and not block.override_library):
-                        collection.remove(block)
+            _cleanup_assets(assets)
     except Exception as error:
         return f"Materials applied; previous data cleanup: {error}"
     return ""

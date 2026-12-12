@@ -245,7 +245,8 @@ def _defaults_changed(props, context):
 def _count_changed(props, context):
     if not _sync_depth:
         for entry in props.objects:
-            _sync_levels(entry)
+            if _root(entry) is None:
+                _sync_levels(entry)
 
 
 def _preview_selection(entry, context):
@@ -354,9 +355,9 @@ class LODGenProperties(PropertyGroup):
         update=_defaults_changed,
     )
     iterations: IntProperty(
-        name="Levels (Including LOD0)",
-        description="Create this many editable snapshots; existing sets are never overwritten",
-        default=4,
+        name="LOD Count",
+        description="Number of levels in new sets, including LOD0. Use Delete LOD to shorten an existing set",
+        default=3,
         min=1,
         max=generation.MAX_LEVELS,
         update=_count_changed,
@@ -625,6 +626,85 @@ class LODGEN_OT_Preview(Operator):
         with _quiet_updates():
             entry.level_index = self.level + 1
             entry.ui_message = ""
+        return {"FINISHED"}
+
+
+def _delete_request(context):
+    entry = _active_entry(context)
+    row = _active_level(entry)
+    if not row or row.level < 1 or not _root(entry):
+        raise generation.GenerationError("Select an existing LOD1 or higher; Source and LOD0 are protected")
+    if [r.level for r in entry.levels] != list(range(-1, _level_count(entry))):
+        raise generation.GenerationError("Refresh the level list before deleting a level")
+    if not _previewing(context, _level_object(entry, row.level)):
+        raise generation.GenerationError(f"Show and select LOD{row.level} in the viewport first")
+    return entry, row.level
+
+
+class LODGEN_OT_DeleteLevel(Operator):
+    bl_idname = "lodgen.delete_level"
+    bl_label = "Delete Selected LOD"
+    bl_description = "Delete the previewed LOD from this set; later levels move down without rebuilding"
+    bl_options = {"UNDO"}
+
+    confirm_delete: BoolProperty(default=False, options={"HIDDEN", "SKIP_SAVE"})
+    request_token: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    target_label: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    level: IntProperty(options={"HIDDEN", "SKIP_SAVE"})
+    count: IntProperty(options={"HIDDEN", "SKIP_SAVE"})
+    triangles: IntProperty(options={"HIDDEN", "SKIP_SAVE"})
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "OBJECT" and _active_source(context) is not None
+
+    def invoke(self, context, event):
+        self.confirm_delete = False
+        self.request_token = ""
+        try:
+            entry, level = _delete_request(context)
+            plan = rebuilding.prepare_delete(context, entry.object_ref, level)
+        except generation.GenerationError as error:
+            self.report({"WARNING"}, str(error))
+            return {"CANCELLED"}
+        self.request_token = plan.token
+        self.target_label = plan.target_name
+        self.level, self.count, self.triangles = plan.level, plan.count, plan.triangles
+        return context.window_manager.invoke_props_dialog(
+            self, width=420, title=f"Delete LOD{level}?",
+            confirm_text=f"Delete LOD{level}", cancel_default=True,
+        )
+
+    def draw(self, context):
+        layout = self.layout
+        layout.label(text=f"{self.target_label} · {self.triangles:,} tri", icon="TRASH")
+        layout.label(text=f"Delete this object and its edits. Levels: {self.count} → {self.count - 1}")
+        if self.level + 1 < self.count:
+            layout.label(text="Later levels move down one number without rebuilding.")
+            layout.label(text="Relative budgets use the new previous level.")
+        layout.label(text=f"Preview LOD{self.level - 1} after deletion.")
+
+    def execute(self, context):
+        try:
+            entry, level = _delete_request(context)
+            warning = rebuilding.delete_level(
+                context, entry.object_ref, level, token=self.request_token,
+                confirmed=self.options.is_invoke or self.confirm_delete,
+            )
+        except generation.GenerationError as error:
+            self.report({"WARNING"}, str(error))
+            return {"CANCELLED"}
+        except Exception as error:
+            self.report({"ERROR"}, f"Level deletion failed: {error}")
+            return {"CANCELLED"}
+        with _quiet_updates():
+            # Move the rows themselves, including unsaved budgets, Far and material settings.
+            entry.levels.remove(level + 1)
+            for index in range(level + 1, len(entry.levels)):
+                entry.levels[index].level = index - 1
+            entry.level_index = level  # Source occupies row 0.
+            entry.ui_message = warning
+        self.report({"WARNING"} if warning else {"INFO"}, warning or f"Deleted LOD{level} from {entry.object_ref.name}")
         return {"FINISHED"}
 
 
@@ -912,23 +992,26 @@ class LODGEN_PT_MainPanel(Panel):
         column.operator("lodgen.remove_selected", icon="REMOVE", text="")
         entry = _active_entry(context)
         source = entry.object_ref if entry else None
+        root = _root(entry) if source else None
+        box = layout.box()
+        span = "LOD0 only" if props.iterations == 1 else f"LOD0 – LOD{props.iterations - 1}"
+        box.label(text=f"New sets · {span}")
+        box.prop(props, "iterations", slider=True)
+        if root is None:
+            box.prop(props, "decimation_scale")
         if entry and source:
-            root = _root(entry)
-            if root is None:
-                box = layout.box()
-                box.label(text="New set defaults")
-                box.prop(props, "iterations")
-                box.prop(props, "decimation_scale")
+            count = _level_count(entry)
             row = layout.row(align=True)
-            row.label(text="Levels · actual mesh / %")
+            label = "1 level" if count == 1 else f"{count} levels"
+            row.label(text=f"Current set · {label}" if root else "Planned levels")
             row.operator("lodgen.refresh_levels", text="", icon="FILE_REFRESH")
             layout.template_list(
                 "LODGEN_UL_LevelList", "", entry, "levels", entry, "level_index",
                 rows=min(6, max(3, len(entry.levels))),
             )
-            if len(entry.levels) != _level_count(entry) + 1:
+            if len(entry.levels) != count + 1:
                 layout.label(text="Level metadata changed; refresh the list", icon="ERROR")
-            if _level_count(entry) > 1:
+            if count > 1:
                 layout.prop(entry, "relative_budget")
             selected = _active_level(entry)
             target = _level_object(entry, selected.level) if root and selected else None
@@ -937,6 +1020,10 @@ class LODGEN_PT_MainPanel(Panel):
                 name = "Source" if selected.level == -1 else f"LOD{selected.level}"
                 layout.label(text=f"{name} is not active in the viewport", icon="ERROR")
                 layout.operator("lodgen.preview", text=f"Show {name} in Viewport", icon="HIDE_OFF").level = selected.level
+            if root and selected and selected.level > 0:
+                row = layout.row()
+                row.enabled = bool(target and not needs_preview)
+                row.operator("lodgen.delete_level", text=f"Delete LOD{selected.level}…", icon="TRASH")
             if entry.ui_message:
                 message = layout.column(align=True)
                 for line in textwrap.wrap(entry.ui_message, width=32):
@@ -989,7 +1076,7 @@ class LODGEN_PT_MainPanel(Panel):
                     if type(report.get("bend_triangles_saved")) is int and report["bend_triangles_saved"]:
                         box.label(text=f"Bend pass: −{report['bend_triangles_saved']:,} tri")
                     if report.get("input_triangles") == report["actual_triangles"]:
-                        box.label(text=f"No reduction from LOD{level - 1}", icon="INFO")
+                        box.label(text="No reduction on last build", icon="INFO")
                     if report.get("limited"):
                         warning = box.column(align=True)
                         warning.alert = True
@@ -1035,6 +1122,7 @@ classes = (
     LODGEN_OT_RemoveSelected,
     LODGEN_OT_GenerateLODs,
     LODGEN_OT_Preview,
+    LODGEN_OT_DeleteLevel,
     LODGEN_OT_Rebuild,
     LODGEN_OT_Materials,
     LODGEN_PT_MainPanel,
@@ -1046,7 +1134,14 @@ def _load_levels(_):
     with _quiet_updates():
         for scene in bpy.data.scenes:
             if not scene.library and not scene.override_library:
-                for entry in scene.lodgen_props.objects:
+                props = scene.lodgen_props
+                # Older files may have saved four planned rows but no explicit
+                # count because four was then the RNA default. Keep those plans.
+                if not props.is_property_set("iterations"):
+                    planned = max((len(e.levels) - 1 for e in props.objects if e.object_ref and not _root(e)), default=0)
+                    if props.iterations < planned <= generation.MAX_LEVELS:
+                        props.iterations = planned
+                for entry in props.objects:
                     _sync_levels(entry)
 
 

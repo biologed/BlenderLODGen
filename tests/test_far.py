@@ -56,8 +56,7 @@ class FarTests(SceneTestCase):
 
     def entry(self, source):
         scene = bpy.context.scene
-        scene.lodgen_props.property_unset("iterations")
-        self.assertEqual(scene.lodgen_props.iterations, 4)
+        scene.lodgen_props.iterations = 4
         entry = scene.lodgen_props.objects.add()
         entry.object_ref = source
         entry.profile = "THIN"

@@ -11,9 +11,9 @@ the minimum version in the manifest is not a claim that every newer version is s
 Create independent editable LOD snapshots with Blender's Decimate modifier and an optional bend pass for distant levels.
 
 > [!WARNING]
-> Version 0.6.1 targets **static meshes**, not automatic retopology or export.
-> Creation never overwrites existing sets. A separate rebuild action can replace one derived mesh
-> only after confirmation; Source, LOD0 and other levels are protected.
+> Version 0.7.0 targets **static meshes**, not automatic retopology or export.
+> Creation never overwrites existing sets. Rebuilding or deleting a derived level requires confirmation.
+> Source and LOD0 are protected.
 > Profiles do not infer wood/metal roles from names and do not guarantee the full silhouette or holes.
 > Protection may keep more triangles than requested; the actual count and reason are reported.
 > Inspect silhouettes, thin parts, UVs and shading before accepting any generated level.
@@ -30,9 +30,10 @@ Select source meshes in Object Mode, add them to the list, then create a new LOD
 
 - Batch creation, with preflight of the entire list before allocating output.
 - Individual triangle budgets per level, relative to the previous LOD or to LOD0.
-  Defaults remain `100% → 50% → 25% → 12.5%`.
-- Four levels by default in the panel, **LOD0–LOD3**; one to eight levels are supported.
-- **Far LOD · Straighten Bends** removes shallow curvature from long parts. Enabled on LOD3 in new plans.
+  The default schedule is `100% → 50% → 25%`.
+- **LOD Count** slider from 1 to 8, including LOD0. New sets default to **LOD0–LOD2**.
+- Delete one previewed LOD1+ and renumber later levels without rebuilding them. Supports Undo/Redo.
+- **Far LOD · Straighten Bends** removes shallow curvature from long parts. Enabled on LOD3 if planned.
 - Separate editable meshes, preserving object transforms, parenting, material overrides and data layers.
 - LOD0 uses the viewport-evaluated mesh at the current frame, not render-only modifier settings.
   Source modifiers and source geometry are not applied or edited.
@@ -72,10 +73,28 @@ The fork refuses registration if LODGen's Scene properties are already present.
 
 1. In **Object Mode**, select visible static source meshes.
 2. Click **Add Selected Meshes** in **3D View → Sidebar → Create → LODGen**.
-3. Set **Levels (Including LOD0)** and **Default New-Level Ratio**; defaults are `4` and `0.5`.
+3. Set **LOD Count** and **Default New-Level Ratio**; defaults are `3` and `0.5`.
 4. Select each planned LOD to adjust **Target (%)**, **Far LOD** and optionally **Materials**.
 5. Click **Create New LOD Sets**.
 6. Select a source entry, then a **Source / LOD0 / LOD1 / …** row to preview/select it in the viewport.
+
+### Choosing the count and deleting a level
+
+The **New sets** slider applies to all planned entries in the batch. The caption shows the exact range:
+`1` creates LOD0 only, `3` creates LOD0–LOD2, `4` adds LOD3, and `8` goes through LOD7.
+Source is not counted. Moving the slider never adds to or trims an existing set. **Current set** shows
+the actual count for the selected source independently of the slider.
+
+To shorten an existing set, select its source entry and preview a derived row in Object Mode.
+Click **Delete LOD3…** (or the selected LOD number), review the object name and confirm. The previous
+level becomes active. **Ctrl+Z** restores the deleted level, its edits and its row settings.
+The minus button next to the source list still only removes the list entry.
+
+Deleting a middle level closes the gap. For example, deleting LOD1 makes the former LOD2 the new LOD1.
+Higher levels keep their meshes, materials, Far settings and percentages. Relative budgets now refer to
+the new previous level. Standard object and collection names follow the new numbers; custom names stay intact.
+Deletion requires a dedicated, local level collection and verified mesh ownership. Shared or pinned mesh
+data is retained; a later shared mesh cannot be renumbered. A changed target invalidates the confirmation.
 
 ### Level list and triangle budgets
 
@@ -134,7 +153,7 @@ Changing settings alone never replaces a mesh. Existing levels have separate geo
 
 ### Far LOD · Straighten Bends
 
-A typical four-level plan uses LOD0 as the full Source snapshot, LOD1 at **50–60%** to retain small
+An optional four-level plan uses LOD0 as the full Source snapshot, LOD1 at **50–60%** to retain small
 features, LOD2 at **50% of LOD1** for the main shapes, and LOD3 for the distant silhouette.
 On the last level, try **Relative Budget → 50%**, **Far LOD · Straighten Bends** and **Bend Error → 3.5%**.
 For an existing set, select the LOD3 row and enable Far explicitly. Review **Rebuild Selected LOD3…**
@@ -372,17 +391,18 @@ Create a `dist/` directory if it does not exist, then use Blender's own extensio
 ```shell
 blender --background --factory-startup --command extension validate .
 blender --background --factory-startup --command extension build --source-dir . --output-dir dist
-blender --background --factory-startup --command extension validate dist/lod_gen-0.6.1.zip
-blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/check_package.py -- dist/lod_gen-0.6.1.zip --register --tests
+blender --background --factory-startup --command extension validate dist/lod_gen-0.7.0.zip
+blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/check_package.py -- dist/lod_gen-0.7.0.zip --register --tests
 ```
 
-Replace `0.6.1` with the version in `blender_manifest.toml` when it changes.
+Replace `0.7.0` with the version in `blender_manifest.toml` when it changes.
 NumPy is provided by the supported Blender distribution; the extension does not download dependencies.
 The `[build].paths` list controls the package contents; add new runtime modules/assets there.
 The installer excludes repository metadata, CI scripts and build output.
 The check imports the built ZIP from a temporary directory and enables/disables twice through
 Blender's native addon loader (including restricted registration and pending-timer cleanup).
-With `--tests`, it also runs synthetic scenes from `tests/`, covering budgets, data preservation,
+With `--tests`, it also runs synthetic scenes from `tests/`, covering level counts, deletion, renumbering,
+budgets, data preservation,
 ownership, rollback, context guards, list selection, bend limits, Sharp boundaries, UV seams, material restoration,
 tiling, packed image sampling, texture resizing, atlas compatibility and single-level rebuild behavior,
 including native Undo/Redo snapshots.
@@ -403,8 +423,8 @@ For a new release, update the version in `blender_manifest.toml` (and the legacy
 in `__init__.py` while it remains), then commit and push those changes before tagging. For example:
 
 ```shell
-git tag v0.6.1
-git push origin v0.6.1
+git tag v0.7.0
+git push origin v0.7.0
 ```
 
 If GitHub has disabled workflows in the fork, enable them in its **Actions** tab first.

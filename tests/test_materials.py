@@ -92,6 +92,18 @@ class MaterialTests(SceneTestCase):
         self.assertEqual(initial, context_record())
         self.assertEqual(other, [source_record(o) for o in peers])
 
+    def test_deleting_an_optimized_level_cleans_only_its_generated_assets(self):
+        source = self.panels(2)
+        self.texture(source.data.materials[0])
+        self.generate(source, ratio=1)
+        originals = set(bpy.data.materials), set(bpy.data.images)
+        self.change(source, "ATLAS")
+        self.assertGreater(len(bpy.data.images), len(originals[1]))
+        g.preview(bpy.context, source, 2)
+        plan = r.prepare_delete(bpy.context, source, 2)
+        self.assertFalse(r.delete_level(bpy.context, source, 2, token=plan.token, confirmed=True))
+        self.assertEqual(originals, (set(bpy.data.materials), set(bpy.data.images)))
+
     def test_simplify_shares_one_resized_copy_filters_in_linear_light_and_strips_bump(self):
         source = self.panels(2)
         tex = self.texture(source.data.materials[0])

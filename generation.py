@@ -391,8 +391,8 @@ def _preview_eyes(layer, collections, owned, levels):
     return eyes + best if best is not None else None
 
 
-def preview(context, source, level):
-    """Show an owned snapshot or the source in this view layer, never for render."""
+def preview_target(context, source, level):
+    """Resolve and validate a preview without changing visibility or selection."""
     if context.mode != "OBJECT":
         raise GenerationError("Switch to Object Mode before previewing a level")
     if source is None or source.name not in context.view_layer.objects:
@@ -417,6 +417,12 @@ def preview(context, source, level):
     eyes = _preview_eyes(context.view_layer.layer_collection, set(target.users_collection), owned, set(objects))
     if target.name not in context.view_layer.objects or target.hide_viewport or target.hide_select or eyes is None:
         raise GenerationError("Enable the target object/collection in the active view layer first")
+    return target, objects, eyes
+
+
+def preview(context, source, level):
+    """Show an owned snapshot or the source in this view layer, never for render."""
+    target, objects, eyes = preview_target(context, source, level)
     for layer in eyes:
         layer.hide_viewport = False
     if eyes:
