@@ -42,11 +42,14 @@ Select source meshes in Object Mode, add them to the list, then create a new LOD
 1. Download `lod_gen-<version>.zip` from [Releases](https://github.com/biologed/BlenderLODGen/releases),
    or from a successful [Build extension workflow](https://github.com/biologed/BlenderLODGen/actions/workflows/build.yml)
    under **Artifacts**. The artifact is the installer ZIP itself; do not unpack it.
-2. In Blender, open **Edit → Preferences → Add-ons → Install from Disk…** and select that ZIP.
-3. Enable **LODGen**.
+2. Disable the old upstream **LODGen** first, if it is enabled.
+3. In Blender, open **Edit → Preferences → Add-ons → Install from Disk…** and select that ZIP.
+4. Enable this fork's **LODGen**.
 
 Do not use GitHub's **Code → Download ZIP** as the installer.
-This fork currently keeps the upstream extension ID, `lod_gen`; it replaces the upstream installation.
+This fork keeps the upstream extension ID, `lod_gen`. Installing into a different extension repository
+can create a second installation rather than update the first; do not enable both at once.
+The fork refuses registration if LODGen's Scene properties are already present.
 
 ---
 

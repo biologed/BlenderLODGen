@@ -178,6 +178,10 @@ classes = (
 
 
 def register():
+    if hasattr(bpy.types.Scene, "lodgen_props") or hasattr(bpy.types.Scene, "lodgen_list_index"):
+        raise RuntimeError(
+            "LODGen is already enabled; disable the existing installation before enabling this fork"
+        )
     for cls in classes:
         bpy.utils.register_class(cls)
     bpy.types.Scene.lodgen_props = PointerProperty(type=LODGenProperties)

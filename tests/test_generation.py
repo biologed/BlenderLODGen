@@ -7,6 +7,7 @@ import bpy
 from mathutils import Euler
 
 from lod_gen import generation as core
+from lod_gen import main as addon_ui
 
 
 def inventory():
@@ -378,3 +379,10 @@ class GenerationTests(unittest.TestCase):
         other = self.sphere("DuplicateInput")
         self.assertEqual(len(core.generate(bpy.context, [other, other])), 1)
         self.assertFalse(source.hide_get())
+
+    def test_registration_collision_rejected_before_changing_existing_properties(self):
+        before = set(bpy.types.Scene.bl_rna.properties.keys())
+        with self.assertRaisesRegex(RuntimeError, "already enabled"):
+            addon_ui.register()
+        self.assertEqual(before, set(bpy.types.Scene.bl_rna.properties.keys()))
+        self.assertTrue(hasattr(bpy.types.Scene, "lodgen_props"))
