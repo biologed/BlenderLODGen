@@ -1,12 +1,12 @@
 """Explicit single-level rebuilds, bound to a freshly confirmed scene snapshot."""
 
-from array import array
 from dataclasses import dataclass
 import hashlib
 import json
 import math
 
 import bpy
+import numpy as np
 
 from . import generation as g
 from . import simplify
@@ -28,6 +28,7 @@ class RebuildPlan:
     basis_triangles: int
     requested_triangles: int
     effective_ratio: float
+    all_fixed: int
 
 
 @dataclass(frozen=True)
@@ -63,28 +64,31 @@ def _json(value):
 
 def _mesh_digest(mesh, *, skip_uv_coordinates=False):
     """Include topology, every attribute, normals, deform weights and materials."""
-    digest = hashlib.sha256()
+    digest = hashlib.blake2b(digest_size=32)
 
     def add(value):
         payload = _json(value)
         digest.update(len(payload).to_bytes(8, "little"))
         digest.update(payload)
 
-    def numeric(collection, field, kind, width):
-        values = array(kind, [0]) * (len(collection) * width)
+    def numeric(collection, field, dtype, width):
+        values = np.empty(len(collection) * width, dtype=dtype)
         collection.foreach_get(field, values)
-        if kind == "f" and not all(math.isfinite(value) for value in values):
+        if dtype == np.float32 and not np.isfinite(values).all():
             raise g.GenerationError(f"Mesh field {field!r} contains non-finite values")
         digest.update(len(values).to_bytes(8, "little"))
-        digest.update(values.tobytes())
+        digest.update(values)
 
     add([len(mesh.vertices), len(mesh.edges), len(mesh.loops), len(mesh.polygons)])
-    numeric(mesh.vertices, "co", "f", 3)
-    numeric(mesh.edges, "vertices", "i", 2)
-    numeric(mesh.loops, "vertex_index", "i", 1)
+    numeric(mesh.vertices, "co", np.float32, 3)
+    numeric(mesh.edges, "vertices", np.int32, 2)
+    numeric(mesh.loops, "vertex_index", np.int32, 1)
     for field in ("loop_start", "loop_total", "material_index"):
-        numeric(mesh.polygons, field, "i", 1)
-    add([polygon.use_smooth for polygon in mesh.polygons])
+        numeric(mesh.polygons, field, np.int32, 1)
+    numeric(mesh.polygons, "use_smooth", np.bool_, 1)
+    # Keep every component in the token, but avoid millions of Python floats
+    # and JSON booleans on meshes with numerous CORNER layers.
+    dtypes = {"FLOAT": np.float32, "INT": np.int32, "BOOLEAN": np.bool_}
     uv_names = {layer.name for layer in mesh.uv_layers} if skip_uv_coordinates else set()
     for attribute in sorted(mesh.attributes, key=lambda item: item.name):
         add([attribute.name, attribute.domain, attribute.data_type, len(attribute.data)])
@@ -97,12 +101,12 @@ def _mesh_digest(mesh, *, skip_uv_coordinates=False):
         if field is None:
             raise g.GenerationError(f"Cannot safely fingerprint attribute {attribute.name!r}")
         prop = properties[field]
-        if prop.type in {"FLOAT", "INT"}:
-            numeric(attribute.data, field, "f" if prop.type == "FLOAT" else "i", prop.array_length or 1)
+        if prop.type in dtypes:
+            numeric(attribute.data, field, dtypes[prop.type], prop.array_length or 1)
         else:
             add([getattr(item, field) for item in attribute.data])
     add(mesh.has_custom_normals)
-    numeric(mesh.corner_normals, "vector", "f", 3)
+    numeric(mesh.corner_normals, "vector", np.float32, 3)
     add([[tuple((group.group, group.weight)) for group in vertex.groups] for vertex in mesh.vertices])
     add([material for material in mesh.materials])
     add(mesh.uv_layers.active_index)
@@ -284,7 +288,8 @@ def prepare(context, source, level, ratio=0.5, *, settings=None, from_lod0=False
         ] if settings.surface_transfer else []
         # Validate group weights on evaluated data as well as the editable input.
         try:
-            simplify._Guard(mesh, previous, settings)
+            guard = simplify._Guard(mesh, previous, settings)
+            all_fixed = guard.user_anchor_count if guard.user_anchor_count == len(mesh.vertices) else 0
         except simplify.ReductionError as error:
             raise g.GenerationError(str(error)) from error
     _preflight(context, source, level, ratio)
@@ -301,6 +306,7 @@ def prepare(context, source, level, ratio=0.5, *, settings=None, from_lod0=False
         g.triangle_count(target.data), input_triangles, settings.encoded(),
         from_lod0, basis_triangles, budget.requested(input_triangles, basis_triangles),
         min(1.0, budget.requested(input_triangles, basis_triangles) / input_triangles),
+        all_fixed,
     )
 
 

@@ -379,11 +379,23 @@ def _level_details(entry, row):
     }
 
 
+def _previewing(context, obj):
+    space = context.space_data
+    viewport = space if space and space.type == "VIEW_3D" else None
+    return bool(
+        obj and context.view_layer.objects.active == obj
+        and obj.select_get(view_layer=context.view_layer)
+        and obj.visible_get(view_layer=context.view_layer, viewport=viewport)
+    )
+
+
 def _selected_state(context):
     entry = _active_entry(context)
     row = _active_level(entry)
     if entry is None or entry.object_ref is None or row is None or row.level < 1:
         raise generation.GenerationError("Select an existing derived LOD in the level list")
+    if not _previewing(context, _level_object(entry, row.level)):
+        raise generation.GenerationError(f"Show and select LOD{row.level} in the viewport before rebuilding")
     return json.dumps([
         entry.object_ref.as_pointer(), row.level, _level_budget(entry, row).encoded(),
         _entry_settings(entry).encoded(),
@@ -567,10 +579,7 @@ class LODGEN_OT_Rebuild(Operator):
     from_lod0: BoolProperty(default=False)
     use_selected: BoolProperty(default=False, options={"HIDDEN", "SKIP_SAVE"})
     selection_key: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
-    confirm_replace: BoolProperty(
-        name="Discard mesh edits on this LOD",
-        default=False, options={"SKIP_SAVE"},
-    )
+    confirm_replace: BoolProperty(default=False, options={"HIDDEN", "SKIP_SAVE"})
     request_token: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
     source_label: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
     target_label: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
@@ -578,40 +587,60 @@ class LODGEN_OT_Rebuild(Operator):
     input_triangles: IntProperty(options={"HIDDEN", "SKIP_SAVE"})
     basis_triangles: IntProperty(options={"HIDDEN", "SKIP_SAVE"})
     requested_triangles: IntProperty(options={"HIDDEN", "SKIP_SAVE"})
+    all_fixed: IntProperty(options={"HIDDEN", "SKIP_SAVE"})
     recipe_label: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
 
     @classmethod
     def poll(cls, context):
         return context.mode == "OBJECT" and _active_source(context) is not None
 
+    def _request(self, context, *, opening=False):
+        if not self.use_selected:
+            return self.level, budgets.Budget(self.ratio, self.from_lod0)
+        key = _selected_state(context)
+        if opening:
+            self.selection_key = key
+        elif self.selection_key != key:
+            raise generation.GenerationError("Selection or budget changed; reopen the confirmation dialog")
+        entry = _active_entry(context)
+        row = _active_level(entry)
+        # A second float32 round-trip through the operator's ratio would turn
+        # e.g. 35% of 1,280 into 447 instead of the 448 shown in the panel.
+        return row.level, _level_budget(entry, row)
+
     def invoke(self, context, event):
         self.confirm_replace = False
         self.request_token = ""
         try:
-            if self.use_selected:
-                self.selection_key = _selected_state(context)
-                entry = _active_entry(context)
-                row = _active_level(entry)
-                self.level = row.level
-                self.ratio = row.remaining_percent / 100
-                self.from_lod0 = entry.from_lod0
+            # Operator Search has no button properties. It must not silently
+            # pick the default LOD1 while another row is being previewed.
+            if not self.properties.is_property_set("level"):
+                self.use_selected = True
+            level, budget = self._request(context, opening=True)
             plan = rebuilding.prepare(
-                context, _active_source(context), self.level, self.ratio,
+                context, _active_source(context), level, budget.ratio,
                 settings=_entry_settings(_active_entry(context)),
-                from_lod0=self.from_lod0,
+                from_lod0=budget.from_lod0,
             )
         except generation.GenerationError as error:
             self.report({"WARNING"}, str(error))
             return {"CANCELLED"}
         self.request_token = plan.token
+        self.level = plan.level
+        self.ratio = plan.ratio
+        self.from_lod0 = plan.from_lod0
         self.source_label = plan.source_name
         self.target_label = plan.target_name
         self.current_triangles = plan.current_triangles
         self.input_triangles = plan.input_triangles
         self.basis_triangles = plan.basis_triangles
         self.requested_triangles = plan.requested_triangles
+        self.all_fixed = plan.all_fixed
         self.recipe_label = plan.recipe
-        return context.window_manager.invoke_props_dialog(self, width=460)
+        return context.window_manager.invoke_props_dialog(
+            self, width=460, title=f"Replace LOD{level} mesh?",
+            confirm_text=f"Replace LOD{level}", cancel_default=True,
+        )
 
     def draw(self, context):
         layout = self.layout
@@ -627,22 +656,23 @@ class LODGEN_OT_Rebuild(Operator):
         layout.label(text=f"Requested target: {self.requested_triangles:,} tri")
         if self.requested_triangles > self.input_triangles:
             layout.label(text="Above available input: no upsampling or detail restoration.", icon="ERROR")
-        layout.label(text="Protection can keep more triangles than the target.")
+        elif self.all_fixed:
+            layout.label(text=f"All {self.all_fixed:,} vertices fixed: no reduction.", icon="ERROR")
+        else:
+            layout.label(text="Protection can keep more triangles than the target.")
         layout.label(text="Source, LOD0 and other levels will not be rebuilt.")
-        layout.label(text="Selected mesh edits, UVs and normals will be replaced.", icon="ERROR")
-        layout.prop(self, "confirm_replace")
+        layout.label(text=f"Discard edits, UVs and normals on LOD{self.level} only.", icon="ERROR")
 
     def execute(self, context):
         try:
-            if self.use_selected and (
-                not self.selection_key or self.selection_key != _selected_state(context)
-            ):
-                raise generation.GenerationError("Selection or budget changed; reopen the confirmation dialog")
+            level, budget = self._request(context)
+            # The interactive invoke path reaches execute only on the dialog's
+            # explicit Replace action. Direct EXEC calls still require opt-in.
             result = rebuilding.rebuild(
-                context, _active_source(context), self.level, self.ratio,
-                confirmed=self.confirm_replace, token=self.request_token,
+                context, _active_source(context), level, budget.ratio,
+                confirmed=self.options.is_invoke or self.confirm_replace, token=self.request_token,
                 settings=_entry_settings(_active_entry(context)),
-                from_lod0=self.from_lod0,
+                from_lod0=budget.from_lod0,
             )
         except generation.GenerationError as error:
             self.report({"WARNING"}, str(error))
@@ -650,12 +680,12 @@ class LODGEN_OT_Rebuild(Operator):
         except Exception as error:
             self.report({"ERROR"}, f"Rebuild failed; target mesh restored: {error}")
             return {"CANCELLED"}
-        self.report({"INFO"}, f"Rebuilt {result.target_name}: {result.triangles:,} triangles; other levels kept")
+        before = f"{self.current_triangles:,} → " if self.current_triangles else ""
+        status = f"Rebuilt {result.target_name}: {before}{result.triangles:,} tri"
         if result.limited:
-            self.report(
-                {"WARNING"},
-                f"Requested {result.requested_triangles:,} tri; kept {result.triangles:,}: {result.reason}",
-            )
+            self.report({"WARNING"}, f"{status} (target {result.requested_triangles:,}): {result.reason}")
+        else:
+            self.report({"INFO"}, status)
         if result.appearance_warning:
             self.report({"WARNING"}, result.appearance_warning)
         if result.cleanup_warning:
@@ -703,6 +733,16 @@ class LODGEN_PT_MainPanel(Panel):
             if _level_count(entry) > 1:
                 layout.prop(entry, "relative_budget")
             selected = _active_level(entry)
+            target = _level_object(entry, selected.level) if root and selected else None
+            needs_preview = target is not None and not _previewing(context, target)
+            if needs_preview:
+                name = "Source" if selected.level == -1 else f"LOD{selected.level}"
+                layout.label(text=f"{name} is not active in the viewport", icon="ERROR")
+                layout.operator("lodgen.preview", text=f"Show {name} in Viewport", icon="HIDE_OFF").level = selected.level
+            if entry.ui_message:
+                message = layout.column(align=True)
+                for line in textwrap.wrap(entry.ui_message, width=32):
+                    message.label(text=line)
             box = layout.box()
             if selected and selected.level > 0:
                 level = selected.level
@@ -732,21 +772,23 @@ class LODGEN_PT_MainPanel(Panel):
                     box.label(text=str(error), icon="ERROR")
                 if root:
                     row = box.row()
-                    row.enabled = bool(previous and _level_object(entry, level) and selected.remaining_percent > 0)
+                    row.enabled = bool(previous and target and not needs_preview and selected.remaining_percent > 0)
                     operator = row.operator("lodgen.rebuild", text=f"Rebuild Selected LOD{level}…", icon="FILE_REFRESH")
                     operator.use_selected = True
-                    box.label(text="Only this level · confirmation required")
+                    box.label(text="Only this level · confirm to replace")
                 else:
                     box.label(text="Planned · applied when creating the set")
-                box.label(text="Changing targets does not rebuild meshes")
                 report = details["report"] if details else {}
                 if type(report.get("requested_triangles")) is int and type(report.get("actual_triangles")) is int:
                     box.separator()
-                    box.label(text=f"Last build: {report['requested_triangles']:,} → {report['actual_triangles']:,} tri")
+                    box.label(text=f"Last target: {report['requested_triangles']:,} tri")
+                    box.label(text=f"Last result: {report['actual_triangles']:,} tri")
+                    if report.get("input_triangles") == report["actual_triangles"]:
+                        box.label(text=f"No reduction from LOD{level - 1}", icon="INFO")
                     if report.get("limited"):
                         warning = box.column(align=True)
                         warning.alert = True
-                        for line in textwrap.wrap(report.get("reason") or "Budget limited by protection", width=42):
+                        for line in textwrap.wrap(report.get("reason") or "Budget limited by protection", width=32):
                             warning.label(text=line)
                 else:
                     box.label(text="Protection may keep extra triangles")
@@ -770,10 +812,6 @@ class LODGEN_PT_MainPanel(Panel):
                 box.prop_search(entry, "protected_group", previous or source, "vertex_groups")
                 box.label(text="Protection group: 1 = fixed, 0 = free")
                 box.label(text="Settings alone never rebuild a mesh")
-            if entry.ui_message:
-                box = layout.box()
-                for line in textwrap.wrap(entry.ui_message, width=44):
-                    box.label(text=line, icon="INFO")
         layout.operator("lodgen.generate_lods", icon="MOD_DECIM")
         layout.label(text="Create only — existing sets are kept", icon="LOCKED")
 

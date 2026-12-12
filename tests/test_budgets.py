@@ -353,6 +353,44 @@ class LevelListTests(SceneTestCase):
         self.assertEqual(entry.level_index, 4)
         self.assertIs(bpy.context.view_layer.objects.active, levels[3])
 
+    def test_selecting_level_reopens_only_owned_eyes_in_this_view_layer(self):
+        source, root, levels = self.generate(self.sphere(), count=4)
+        entry = self.add_entry(source)
+        entry.level_index = 4
+        other = bpy.context.scene.view_layers.new("Other")
+        layer = bpy.context.view_layer.layer_collection.children[root.name]
+        second = other.layer_collection.children[root.name]
+        for parent in (layer, second):
+            parent.hide_viewport = True
+            for child in parent.children:
+                child.hide_viewport = True
+        flags = [obj.hide_render for obj in [source] + levels]
+        entry.level_index = 3
+        self.assertFalse(entry.ui_message)
+        self.assertTrue(ui._previewing(bpy.context, levels[2]))
+        self.assertFalse(layer.hide_viewport)
+        self.assertEqual([child.hide_viewport for child in layer.children], [True, True, False, True])
+        self.assertTrue(second.hide_viewport)
+        self.assertTrue(all(child.hide_viewport for child in second.children))
+        self.assertEqual([obj.hide_render for obj in [source] + levels], flags)
+
+    def test_hidden_foreign_content_or_locked_child_prevents_partial_reveal(self):
+        source, root, levels = self.generate(self.sphere(), count=4)
+        entry = self.add_entry(source)
+        layer = bpy.context.view_layer.layer_collection.children[root.name]
+        layer.hide_viewport = True
+        layer.children[2].collection.hide_select = True
+        before = context_record(), [obj.hide_get() for obj in [source] + levels]
+        entry.level_index = 3
+        self.assertTrue(entry.ui_message)
+        self.assertTrue(layer.hide_viewport)
+        layer.children[2].collection.hide_select = False
+        root.objects.link(bpy.data.objects.new("User object", None))
+        entry.level_index = 2
+        self.assertTrue(entry.ui_message)
+        self.assertTrue(layer.hide_viewport)
+        self.assertEqual(before, (context_record(), [obj.hide_get() for obj in [source] + levels]))
+
     def test_live_mesh_counts_not_creation_counts_are_available_to_the_list(self):
         source, root, levels = self.generate(self.sphere(), count=4)
         entry = self.add_entry(source)
@@ -485,6 +523,45 @@ class LevelListTests(SceneTestCase):
                 level=3, confirm_replace=True, request_token=plan.token,
             ), {"CANCELLED"})
             self.assertEqual(before, (inventory(), [source_record(obj) for obj in levels]))
+
+    def test_selected_confirmation_rejects_a_hidden_or_inactive_target(self):
+        source, root, levels = self.generate(self.sphere(), count=4)
+        entry = self.add_entry(source)
+        entry.level_index = 3
+        key = ui._selected_state(bpy.context)
+        plan = r.prepare(bpy.context, source, 2)
+        layer = bpy.context.view_layer.layer_collection.children[root.name]
+        for case in ("hidden", "inactive"):
+            if case == "hidden":
+                layer.children[2].hide_viewport = True
+                bpy.context.view_layer.update()
+            else:
+                self.assertEqual(bpy.ops.lodgen.preview(level=2), {"FINISHED"})
+                bpy.context.view_layer.objects.active = levels[1]
+            before = inventory(), context_record(), source_record(levels[2])
+            self.assertEqual(bpy.ops.lodgen.rebuild(
+                use_selected=True, selection_key=key,
+                level=2, confirm_replace=True, request_token=plan.token,
+            ), {"CANCELLED"})
+            self.assertEqual(before, (inventory(), context_record(), source_record(levels[2])))
+
+    def test_selected_operator_preserves_exact_panel_target_and_requires_confirmation(self):
+        source, _, levels = self.generate(self.sphere(subdivisions=4), count=4)
+        entry = self.add_entry(source)
+        entry.level_index = 2
+        row = entry.levels[2]
+        row.remaining_percent = 35
+        self.assertEqual(ui._level_details(entry, row)["target_triangles"], 448)
+        plan = r.prepare(bpy.context, source, 1, 0.35)
+        kwargs = dict(
+            use_selected=True, selection_key=ui._selected_state(bpy.context),
+            level=1, ratio=0.35, request_token=plan.token,
+        )
+        before = inventory(), source_record(levels[1])
+        self.assertEqual(bpy.ops.lodgen.rebuild(**kwargs), {"CANCELLED"})
+        self.assertEqual(before, (inventory(), source_record(levels[1])))
+        self.assertEqual(bpy.ops.lodgen.rebuild(confirm_replace=True, **kwargs), {"FINISHED"})
+        self.assertEqual(json.loads(levels[1][g.REDUCTION_KEY])["requested_triangles"], 448)
 
 
 if __name__ == "__main__":

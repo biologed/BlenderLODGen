@@ -137,6 +137,24 @@ class RebuildTests(SceneTestCase):
             r.rebuild(bpy.context, source, 2, 0.25, confirmed=True, token=token)
         self.assertEqual(before, (inventory(), source_record(levels[2])))
 
+    def test_bulk_fingerprint_checks_booleans_smoothing_and_nonfinite_attributes(self):
+        source, _, levels = self.make_set()
+        mesh = levels[2].data
+        mask = mesh.attributes.new(name="ArtistMask", type="BOOLEAN", domain="CORNER")
+        token = r.prepare(bpy.context, source, 2).token
+        mask.data[-1].value = True
+        with self.assertRaisesRegex(g.GenerationError, "stale"):
+            r.rebuild(bpy.context, source, 2, confirmed=True, token=token)
+        token = r.prepare(bpy.context, source, 2).token
+        mesh.polygons[-1].use_smooth = not mesh.polygons[-1].use_smooth
+        with self.assertRaisesRegex(g.GenerationError, "stale"):
+            r.rebuild(bpy.context, source, 2, confirmed=True, token=token)
+        values = mesh.attributes.new(name="HandPaint", type="FLOAT", domain="CORNER")
+        values.data[-1].value = float("nan")
+        with self.assertRaisesRegex(g.GenerationError, "non-finite"):
+            r.prepare(bpy.context, source, 2)
+        self.assertIs(levels[2].data, mesh)
+
     def test_hidden_input_modifiers_are_evaluated_without_unhiding(self):
         source, root, levels = self.make_set()
         previous = levels[1]

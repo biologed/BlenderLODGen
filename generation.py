@@ -323,12 +323,26 @@ def generate(
     return results
 
 
-def _visible_collection_path(layer_collection, collections):
-    if layer_collection.exclude or layer_collection.hide_viewport or layer_collection.collection.hide_viewport:
-        return False
-    return layer_collection.collection in collections or any(
-        _visible_collection_path(child, collections) for child in layer_collection.children
-    )
+def _preview_eyes(layer, collections, owned, levels):
+    """Find a usable path without touching any eyes until the whole path is safe."""
+    collection = layer.collection
+    if layer.exclude or collection.hide_viewport or collection.hide_select:
+        return None
+    eyes = ()
+    if layer.hide_viewport:
+        # A local Outliner eye on the set/level is part of preview. Never
+        # reveal unrelated objects, user parent collections or global locks.
+        if (
+            collection not in owned or collection.users - int(collection.use_fake_user) != 1
+            or any(obj not in levels for obj in collection.all_objects)
+        ):
+            return None
+        eyes = (layer,)
+    if collection in collections:
+        return eyes
+    paths = (_preview_eyes(child, collections, owned, levels) for child in layer.children)
+    best = min((path for path in paths if path is not None), key=len, default=None)
+    return eyes + best if best is not None else None
 
 
 def preview(context, source, level):
@@ -353,11 +367,14 @@ def preview(context, source, level):
         if len(matches) != 1:
             raise GenerationError("The requested level is missing or ambiguous; no visibility was changed")
         target = matches[0]
-    if (
-        target.name not in context.view_layer.objects or target.hide_viewport or target.hide_select
-        or not _visible_collection_path(context.view_layer.layer_collection, target.users_collection)
-    ):
+    owned = {root, *root.children} if level >= 0 else set()
+    eyes = _preview_eyes(context.view_layer.layer_collection, set(target.users_collection), owned, set(objects))
+    if target.name not in context.view_layer.objects or target.hide_viewport or target.hide_select or eyes is None:
         raise GenerationError("Enable the target object/collection in the active view layer first")
+    for layer in eyes:
+        layer.hide_viewport = False
+    if eyes:
+        context.view_layer.update()
     # Match Blender's own object-add behavior in an isolated 3D viewport.
     viewport = context.space_data
     if viewport and viewport.type == "VIEW_3D" and viewport.local_view:

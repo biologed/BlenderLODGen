@@ -11,7 +11,7 @@ the minimum version in the manifest is not a claim that every newer version is s
 Create independent editable LOD snapshots using Blender's built-in Decimate modifier.
 
 > [!WARNING]
-> Version 0.4.2 targets **static meshes**, not automatic retopology or export.
+> Version 0.4.3 targets **static meshes**, not automatic retopology or export.
 > Creation never overwrites existing sets. A separate rebuild action can replace one derived mesh
 > only after confirmation; Source, LOD0 and other levels are protected.
 > Profiles do not infer wood/metal roles from names and do not guarantee the full silhouette or holes.
@@ -79,7 +79,11 @@ The level list replaces the grid of preview buttons and the separate target-LOD 
 The selected derived row exposes its own **Target (%)** and **Rebuild Selected LOD…** action.
 Source and LOD0 are protected and have no rebuild button. Planned rows have no viewport object yet.
 Selection only changes preview/selection in Object Mode, never geometry or render flags.
-Excluded/locked targets and Edit Mode are reported without forcibly enabling collections or switching modes.
+Selecting an owned level can open its set and level **Outliner eyes** in the active view layer.
+Preview does not open hidden user parents, collections containing unrelated objects, shared collection eyes,
+global viewport restrictions or excluded/selection-locked paths. Edit Mode is left alone.
+If the viewport and row disagree, **Show LOD… in Viewport** restores the preview.
+The list rebuild requires the actual target to be active, selected and visible, including at confirmation.
 
 **Target (%)** is the requested triangle budget, **not the current mesh's measured percentage**
 and not vertex-group protection weights:
@@ -95,7 +99,8 @@ the **actual current input counts**, including supported modifiers. It does not 
 as if every previous reduction had achieved its requested budget.
 For example, with LOD0 = 28,000 and current LOD1 = 18,000, 50% of LOD1 requests 9,000 triangles:
 the equivalent absolute budget is about 32.14% of LOD0, not 25%.
-The float32 UI conversion avoids dropping an integer target by one triangle due to rounding.
+Conversion and list rebuilding use the same stored percentage as the panel. For example, 35% of 1,280
+requests 448 triangles, without rounding down a second time in the confirmation dialog.
 Custom percentages are retained when changing the default new-level ratio; existing sets are not reseeded.
 Switching only converts settings: no mesh is rebuilt. The absolute mode uses the actual LOD0 snapshot,
 not the current Source or old creation statistics. It **does not** change the geometry input:
@@ -158,7 +163,10 @@ The tolerance is relative to each operation's current input, not a global LOD0 b
 Mark critical rims, corners and endpoints explicitly when needed.
 
 If a result fails the guards, the add-on makes at most four native reduction attempts with progressively
-larger budgets, then keeps a copy of the full input if needed. No geometry is silently deleted to hit a percentage.
+larger budgets, then keeps a copy of the full input if needed. For isolated bounds failures it temporarily
+fixes the affected components and reserves their triangle cost when that is cheaper than halving the savings
+across the entire mesh. Every retry passes the same checks. The extra locks are private and do not paint
+the user's group. A fully fixed input is copied exactly; the dialog identifies it before replacement.
 A **limited** warning means the requested ratio was not achieved. Actual triangle counts and recipe/reduction
 reports are saved on each owned LOD Object (`_lodgen_recipe`, `_lodgen_reduction`).
 Temporary identity attributes are removed before handoff; Source and LOD0 geometry remain unchanged.
@@ -199,8 +207,10 @@ Use **Source** to return to the original before editing it.
 
 1. Select the source entry in the list. The original source may remain hidden while previewing a LOD.
 2. Select an existing **LOD1 or higher** in the level list; set its **Target (%)**, budget basis and source recipe.
-3. Click **Rebuild Selected LOD…**, review the input, budget basis and requested/current triangle counts, check
-   **Discard mesh edits on this LOD**, and confirm.
+3. Click **Rebuild Selected LOD…**. Review the named target, input, budget and triangle counts.
+   Click **Replace LOD…** to discard edits on that one level. **Cancel** is the default.
+   The status bar reports the old and new counts. An unchanged count can mean protection prevented reduction;
+   the panel shows the last result and reason.
 
 `LOD2` is rebuilt from the **current LOD1**, including its hand edits and supported viewport modifiers.
 It is **not** rebuilt from Source, and does not trigger a cascade into LOD3 or later levels.
@@ -252,11 +262,11 @@ Create a `dist/` directory if it does not exist, then use Blender's own extensio
 ```shell
 blender --background --factory-startup --command extension validate .
 blender --background --factory-startup --command extension build --source-dir . --output-dir dist
-blender --background --factory-startup --command extension validate dist/lod_gen-0.4.2.zip
-blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/check_package.py -- dist/lod_gen-0.4.2.zip --register --tests
+blender --background --factory-startup --command extension validate dist/lod_gen-0.4.3.zip
+blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/check_package.py -- dist/lod_gen-0.4.3.zip --register --tests
 ```
 
-Replace `0.4.2` with the version in `blender_manifest.toml` when it changes.
+Replace `0.4.3` with the version in `blender_manifest.toml` when it changes.
 NumPy is provided by the supported Blender distribution; the extension does not download dependencies.
 The `[build].paths` list controls the package contents; add new runtime modules/assets there.
 The installer excludes repository metadata, CI scripts and build output.

@@ -68,7 +68,7 @@ class AppearanceTests(SceneTestCase):
 
     def assert_clean(self, obj):
         self.assertFalse(any(attr.name.startswith("__lodgen_") for attr in obj.data.attributes))
-        self.assertFalse(any(group.name.startswith("__LODGen_surface_") for group in obj.vertex_groups))
+        self.assertFalse(any(group.name.startswith("__LODGen_") for group in obj.vertex_groups))
 
     def test_shader_channels_ignore_disconnected_old_uv_nodes(self):
         source = self.grid(color=True)

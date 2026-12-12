@@ -15,6 +15,7 @@ PROFILES = (
     ("THIN", "Thin Parts", "Collapse without planar dissolving; guard parts and measured bounds"),
 )
 PLANAR_DELIMITERS = {"NORMAL", "MATERIAL", "SEAM", "SHARP", "UV"}
+MAX_ATTEMPTS = 4
 
 
 class ReductionError(ValueError):
@@ -146,6 +147,7 @@ class _Guard:
         for index in locked_vertices:
             self.anchors[index + 1] = tuple(mesh.vertices[index].co)
         self.bounds = {}
+        self.out_of_bounds = set()
         if self.guard_parts:
             for label, indices in enumerate(self.parts, 1):
                 points = self.positions[indices]
@@ -180,6 +182,7 @@ class _Guard:
             )
 
     def check(self, mesh):
+        self.out_of_bounds.clear()
         parts, rendered = _parts(mesh)
         if self.anchor_tag:
             attribute = mesh.attributes.get(self.anchor_tag)
@@ -222,8 +225,29 @@ class _Guard:
                     np.any(np.abs(projected.min(axis=0) - lower) > tolerance)
                     or np.any(np.abs(projected.max(axis=0) - upper) > tolerance)
                 ):
-                    return "a component exceeded the oriented-bounds tolerance"
+                    self.out_of_bounds.add(label)
+            if self.out_of_bounds:
+                return "Part dimensions would exceed the allowed change"
         return ""
+
+    def local_retry(self, mesh, remaining):
+        """Lock offending parts only when cheaper than halving the savings."""
+        if not self.out_of_bounds:
+            return [], 0
+        # Use the actual Collapse input, since planar dissolve may have
+        # changed vertex indices. Each triangle belongs to exactly one part.
+        labels = np.empty(len(mesh.vertices), dtype=np.int32)
+        mesh.attributes[self.component_tag].data.foreach_get("value", labels)
+        mask = np.isin(labels, list(self.out_of_bounds))
+        mesh.calc_loop_triangles()
+        vertices = np.empty(3 * len(mesh.loop_triangles), dtype=np.int32)
+        mesh.loop_triangles.foreach_get("vertices", vertices)
+        # Reserve the full cost of these parts instead of forcing the rest
+        # of the model to absorb their reduction. Never loosen the checks.
+        cost = np.count_nonzero(mask[vertices[::3]])
+        if not cost or 2 * cost >= remaining:
+            return [], 0
+        return np.flatnonzero(mask).tolist(), cost
 
     def strip(self, mesh):
         for name in self.names:
@@ -249,9 +273,9 @@ def reduce(
         raise ReductionError(str(error)) from error
     locked = surface.locked_vertices(input_mesh) if surface else []
     guard = _Guard(input_mesh, template, settings, locked_vertices=locked)
-    if requested > input_count:
-        # A larger budget cannot restore details removed by an earlier LOD.
-        # Keep the actual input, including its corner data and hand edits.
+    if requested > input_count or guard.user_anchor_count == len(input_mesh.vertices):
+        # Neither an oversized budget nor a fully fixed input calls for
+        # remeshing. Preserve its exact corner data and hand edits.
         accepted = input_mesh.copy()
         accepted.use_fake_user = False
         staging.meshes.append(accepted)
@@ -259,8 +283,9 @@ def reduce(
             surface.stamp(accepted)
         return accepted, Report(
             settings.profile, input_count, requested, input_count, guard.user_anchor_count,
-            len(guard.parts) if guard.guard_parts else 0, 0, False, True,
-            "target exceeds the previous LOD; kept full input without upsampling",
+            len(guard.parts) if guard.guard_parts else 0, 0, False, requested != input_count,
+            "target exceeds the previous LOD; kept full input without upsampling"
+            if requested > input_count else f"All {guard.user_anchor_count:,} vertices are fixed",
             tuple(channel.name for channel in surface.channels) if surface else (),
             len(locked), False, surface.unhandled if surface else (),
         )
@@ -272,11 +297,6 @@ def reduce(
         surface.stamp(working_mesh)
     working = staging.copy_object(template, working_mesh, collection, "__LODGen_reduce__")
     working.hide_viewport = False
-    auto_group = ""
-    if locked:
-        group = working.vertex_groups.new(name="__LODGen_surface_" + uuid.uuid4().hex)
-        group.add([label - 1 for label in guard.anchors], 1.0, "REPLACE")
-        auto_group = group.name
     planar_applied = False
     reason = ""
     if settings.profile == "HARD_SURFACE" and settings.planar_angle > 0 and not locked:
@@ -301,18 +321,36 @@ def reduce(
     modifier.decimate_type = "COLLAPSE"
     modifier.use_collapse_triangulate = True
     modifier.use_symmetry = False
-    if settings.protected_group or auto_group:
-        # Blender skips collapse edges touching zero-influence vertices.
-        # Inverting binary weights makes group weight 1 an actual fixed vertex.
-        modifier.vertex_group = auto_group or settings.protected_group
+    auto_group = ""
+
+    def pin_vertices(indices):
+        nonlocal auto_group
+        if not auto_group:
+            group = working.vertex_groups.new(name="__LODGen_fixed_" + uuid.uuid4().hex)
+            auto_group = group.name
+            # Combine the artist's mask and appearance locks without ever
+            # adding retry weights to the artist's group, even after planar.
+            if guard.anchor_tag:
+                pins = working_mesh.attributes[guard.anchor_tag].data
+                group.add([i for i, item in enumerate(pins) if item.value in guard.anchors], 1.0, "REPLACE")
+            modifier.vertex_group = auto_group
+        if indices:
+            working.vertex_groups[auto_group].add(indices, 1.0, "REPLACE")
+
+    if guard.anchors or guard.guard_parts:
+        # Invert influence: weight 1 cannot participate in edge collapses.
         modifier.invert_vertex_group = True
         modifier.vertex_group_factor = 1.0
+        if locked:
+            pin_vertices([])
+        elif settings.protected_group:
+            modifier.vertex_group = settings.protected_group
     base_count = _triangles(working_mesh)
     trial_ratio = min(1.0, requested / max(1, base_count))
     attempts = 0
     accepted = None
     transferred = False
-    for _ in range(4):
+    for _ in range(MAX_ATTEMPTS):
         attempts += 1
         modifier.ratio = trial_ratio
         candidate = evaluate(context, working, staging)
@@ -328,9 +366,15 @@ def reduce(
             break
         reason = failure or "invalid triangle count"
         staging.discard_mesh(candidate)
-        trial_ratio = (trial_ratio + 1.0) * 0.5
+        if attempts < MAX_ATTEMPTS:
+            indices, cost = guard.local_retry(working_mesh, base_count - count)
+            if indices:
+                pin_vertices(indices)
+                trial_ratio = (count + cost) / base_count
+            else:
+                trial_ratio = (trial_ratio + 1.0) * 0.5
     if accepted is not None and auto_group:
-        clean = staging.copy_object(working, accepted, collection, "__LODGen_surface_clean__")
+        clean = staging.copy_object(working, accepted, collection, "__LODGen_fixed_clean__")
         clean.vertex_groups.remove(clean.vertex_groups[auto_group])
         staging.discard_object(clean)
     staging.discard_temporary(working, working_mesh)

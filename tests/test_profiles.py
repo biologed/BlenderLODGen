@@ -4,6 +4,7 @@ import unittest
 from unittest import mock
 
 import bpy
+import bmesh
 from mathutils import Matrix
 import numpy as np
 
@@ -87,8 +88,43 @@ class ProfileTests(SceneTestCase):
         report = json.loads(levels[1][g.REDUCTION_KEY])
         self.assertEqual(report["protected_vertices"], len(positions))
         self.assertTrue(report["limited"])
+        self.assertIn("vertices are fixed", report["reason"])
+        plan = r.prepare(bpy.context, source, 1, settings=s.Settings(protected_group="Fixed"))
+        self.assertEqual(plan.all_fixed, len(positions))
+        self.assertEqual(r._mesh_digest(levels[0].data), r._mesh_digest(levels[1].data))
         self.assertEqual([group.name for group in levels[1].vertex_groups], ["Fixed"])
         self.assert_no_private_attributes(levels[1], {a.name for a in source.data.attributes})
+
+    def test_one_thin_beam_does_not_block_reducing_the_rest_of_a_mesh(self):
+        source = self.sphere(subdivisions=4)
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(source.data)
+            bmesh.ops.create_cube(
+                bm, size=2, matrix=Matrix.Translation((3, 0, 0)) @ Matrix.Diagonal((0.3, 0.001, 0.005, 1)),
+            )
+            bm.to_mesh(source.data)
+        finally:
+            bm.free()
+        beam = {tuple(v.co) for v in source.data.vertices if v.co.x > 2}
+        self.assertEqual(len(beam), 8)
+        source.vertex_groups.new(name="Fixed").add([0], 1, "REPLACE")
+        fixed = tuple(source.data.vertices[0].co)
+        _, _, levels = self.generate(source, ratio=1, count=2)
+        before = source_record(source), source_record(levels[0])
+        for profile in ("THIN", "HARD_SURFACE"):
+            with self.subTest(profile=profile):
+                settings = s.Settings(profile, protected_group="Fixed", surface_transfer=False)
+                plan = r.prepare(bpy.context, source, 1, settings=settings)
+                result = r.rebuild(bpy.context, source, 1, settings=settings, token=plan.token, confirmed=True)
+                mesh = levels[1].data
+                self.assertLess(result.triangles, 0.6 * plan.input_triangles)
+                self.assertEqual(len(s._parts(mesh)[0]), 2)
+                self.assertEqual({tuple(v.co) for v in mesh.vertices if v.co.x > 2}, beam)
+                self.assertEqual([group.name for group in levels[1].vertex_groups], ["Fixed"])
+                self.assertEqual([(tuple(v.co), w.weight) for v in mesh.vertices for w in v.groups], [(fixed, 1)])
+                self.assert_no_private_attributes(levels[1], set())
+                self.assertEqual(before, (source_record(source), source_record(levels[0])))
 
     def test_partial_protection_still_reduces_the_unprotected_region(self):
         source = self.sphere()
