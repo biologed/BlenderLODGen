@@ -1,186 +1,169 @@
 import bpy
-import re
-from bpy.props import (
-    FloatProperty,
-    IntProperty,
-    CollectionProperty,
-    StringProperty,
-    PointerProperty
-)
-from bpy.types import (
-    Panel,
-    Operator,
-    PropertyGroup,
-    UIList
-)
+from bpy.props import CollectionProperty, FloatProperty, IntProperty, PointerProperty
+from bpy.types import Operator, Panel, PropertyGroup, UIList
 
-# -------------------
-# Property Storage
-# -------------------
+from . import generation
+
 
 class LODGenObject(PropertyGroup):
-    object_ref: PointerProperty(
-        name="Object",
-        type=bpy.types.Object
-    )
+    object_ref: PointerProperty(name="Object", type=bpy.types.Object)
+
 
 class LODGenProperties(PropertyGroup):
     objects: CollectionProperty(type=LODGenObject)
     decimation_scale: FloatProperty(
-        name="Decimation Scale",
-        description="Scale for decimation modifier (1.0 = no change, 0.5 = half)",
+        name="Ratio to Previous",
+        description="Remaining triangles relative to the previous level: 0.5 gives 100%, 50%, 25%, 12.5%",
         default=0.5,
-        min=0.0,
-        max=1.0
+        min=0.01,
+        max=1.0,
     )
     iterations: IntProperty(
-        name="Iterations",
-        description="Number of LODs to generate",
-        default=6,
-        min=1
+        name="Levels (Including LOD0)",
+        description="Create this many editable snapshots; existing sets are never overwritten",
+        default=3,
+        min=1,
+        max=generation.MAX_LEVELS,
     )
 
-# -------------------
-# UI List
-# -------------------
+
+def _active_source(context):
+    props = context.scene.lodgen_props
+    index = context.scene.lodgen_list_index
+    if 0 <= index < len(props.objects):
+        return props.objects[index].object_ref
+    return None
+
 
 class LODGEN_UL_ObjectList(UIList):
     def draw_item(self, context, layout, data, item, icon,
                   active_data, active_propname, index):
         obj = item.object_ref
-        layout.label(text=obj.name if obj else "<missing>", icon='MESH_DATA')
+        layout.label(text=obj.name if obj else "<missing>", icon="MESH_DATA")
 
-# -------------------
-# Operators
-# -------------------
 
 class LODGEN_OT_AddSelected(Operator):
     bl_idname = "lodgen.add_selected"
-    bl_label = "Add Selected Objects"
-    bl_description = "Add currently selected objects to LOD list"
-    bl_options = {'REGISTER', 'UNDO'}
-
-    def execute(self, context):
-        props = context.scene.lodgen_props
-        for obj in context.selected_objects:
-            if not any(o.object_ref == obj for o in props.objects):
-                item = props.objects.add()
-                item.object_ref = obj
-        return {'FINISHED'}
-
-class LODGEN_OT_RemoveSelected(Operator):
-    bl_idname = "lodgen.remove_selected"
-    bl_label = "Remove Selected From List"
-    bl_description = "Remove selected entries from the LOD list"
-    bl_options = {'REGISTER', 'UNDO'}
+    bl_label = "Add Selected Meshes"
+    bl_description = "Add selected source meshes, excluding generated levels"
+    bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
     def poll(cls, context):
-        props = context.scene.lodgen_props
-        return props.objects and len(props.objects) > 0
+        return context.mode == "OBJECT" and bool(context.selected_objects)
 
     def execute(self, context):
         props = context.scene.lodgen_props
-        if 0 <= context.scene.lodgen_list_index < len(props.objects):
-            props.objects.remove(context.scene.lodgen_list_index)
-        return {'FINISHED'}
+        added = 0
+        for obj in context.selected_objects:
+            if obj.type != "MESH" or obj.get(generation.SET_KEY):
+                continue
+            if not any(item.object_ref == obj for item in props.objects):
+                props.objects.add().object_ref = obj
+                context.scene.lodgen_list_index = len(props.objects) - 1
+                added += 1
+        self.report({"INFO"}, f"Added {added} source mesh(es)")
+        return {"FINISHED"}
+
+
+class LODGEN_OT_RemoveSelected(Operator):
+    bl_idname = "lodgen.remove_selected"
+    bl_label = "Remove Active Entry"
+    bl_description = "Remove the active entry from the list, not the scene"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        index = context.scene.lodgen_list_index
+        return 0 <= index < len(context.scene.lodgen_props.objects)
+
+    def execute(self, context):
+        props = context.scene.lodgen_props
+        props.objects.remove(context.scene.lodgen_list_index)
+        context.scene.lodgen_list_index = max(0, min(context.scene.lodgen_list_index, len(props.objects) - 1))
+        return {"FINISHED"}
+
 
 class LODGEN_OT_GenerateLODs(Operator):
     bl_idname = "lodgen.generate_lods"
-    bl_label = "Generate LODs"
-    bl_description = "Generate LOD meshes for all objects in the list"
-    bl_options = {'REGISTER', 'UNDO'}
+    bl_label = "Create New LOD Sets"
+    bl_description = "Create static LOD snapshots; never overwrite existing levels or change source visibility"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "OBJECT" and bool(context.scene.lodgen_props.objects)
 
     def execute(self, context):
         props = context.scene.lodgen_props
-        step_scale = props.decimation_scale
-        iterations = props.iterations
+        try:
+            results = generation.generate(
+                context,
+                [item.object_ref for item in props.objects],
+                ratio=props.decimation_scale,
+                count=props.iterations,
+            )
+        except generation.GenerationError as error:
+            self.report({"WARNING"}, str(error))
+            return {"CANCELLED"}
+        except Exception as error:
+            self.report({"ERROR"}, f"Generation failed; new data rolled back: {error}")
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"Created {len(results)} LOD set(s); use Preview to inspect them")
+        return {"FINISHED"}
 
-        for entry in props.objects:
-            original_obj = entry.object_ref
-            if not original_obj or original_obj.type != 'MESH':
-                self.report({'WARNING'}, f"Object {getattr(original_obj, 'name', 'Unknown')} not found or not a mesh, skipping.")
-                continue
 
-            base_name = re.sub(r"\.\d+$", "", original_obj.name)
-            lod_collection_name = f"{base_name}"
+class LODGEN_OT_Preview(Operator):
+    bl_idname = "lodgen.preview"
+    bl_label = "Preview LOD"
+    bl_description = "Show and select this level in the active view layer; render visibility is unchanged"
+    bl_options = {"REGISTER", "UNDO"}
 
-            # Get or create LOD collection
-            if lod_collection_name in bpy.data.collections:
-                target_collection = bpy.data.collections[lod_collection_name]
-                # Remove old LODs but leave the original
-                for o in list(target_collection.objects):
-                    if o != original_obj:
-                        bpy.data.objects.remove(o, do_unlink=True)
-            else:
-                target_collection = bpy.data.collections.new(lod_collection_name)
-                context.scene.collection.children.link(target_collection)
+    level: IntProperty(default=-1, min=-1, max=generation.MAX_LEVELS - 1)
 
-            # Hide the original but do not move it
-            original_obj.hide_set(True)
-            original_obj.hide_render = True
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "OBJECT" and _active_source(context) is not None
 
-            # Create LOD0 mesh from object with all modifiers applied
-            lod0_mesh = bpy.data.meshes.new_from_object(original_obj.evaluated_get(context.evaluated_depsgraph_get()))
-            lod0_obj = bpy.data.objects.new(f"{base_name}_LOD0", lod0_mesh)
-            target_collection.objects.link(lod0_obj)
+    def execute(self, context):
+        try:
+            generation.preview(context, _active_source(context), self.level)
+        except generation.GenerationError as error:
+            self.report({"WARNING"}, str(error))
+            return {"CANCELLED"}
+        return {"FINISHED"}
 
-            current_obj = lod0_obj
-            current_ratio = step_scale
-
-            # Create further LODs progressively
-            for lod_level in range(1, iterations):
-                # Make decimated copy from current_obj
-                temp_obj = current_obj.copy()
-                temp_mesh = current_obj.data.copy()
-                temp_obj.data = temp_mesh
-                bpy.context.scene.collection.objects.link(temp_obj)
-
-                dec_mod = temp_obj.modifiers.new(name="LODGen_Decimate", type='DECIMATE')
-                dec_mod.ratio = current_ratio
-
-                # Generate mesh with decimation applied
-                dec_mesh = bpy.data.meshes.new_from_object(temp_obj.evaluated_get(context.evaluated_depsgraph_get()))
-                bpy.data.objects.remove(temp_obj, do_unlink=True)
-
-                new_obj = bpy.data.objects.new(f"{base_name}_LOD{lod_level}", dec_mesh)
-                target_collection.objects.link(new_obj)
-
-                current_obj = new_obj
-                current_ratio *= step_scale
-
-        self.report({'INFO'}, "LOD generation complete.")
-        return {'FINISHED'}
-
-# -------------------
-# UI Panel
-# -------------------
 
 class LODGEN_PT_MainPanel(Panel):
     bl_label = "LODGen"
     bl_idname = "LODGEN_PT_main"
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = 'Create'
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Create"
 
     def draw(self, context):
         layout = self.layout
         props = context.scene.lodgen_props
-
         row = layout.row()
         row.template_list("LODGEN_UL_ObjectList", "", props, "objects", context.scene, "lodgen_list_index")
-
-        col = row.column(align=True)
-        col.operator("lodgen.add_selected", icon='ADD', text="")
-        col.operator("lodgen.remove_selected", icon='REMOVE', text="")
-
+        column = row.column(align=True)
+        column.operator("lodgen.add_selected", icon="ADD", text="")
+        column.operator("lodgen.remove_selected", icon="REMOVE", text="")
         layout.prop(props, "decimation_scale")
         layout.prop(props, "iterations")
-        layout.operator("lodgen.generate_lods", icon='MOD_DECIM')
+        layout.operator("lodgen.generate_lods", icon="MOD_DECIM")
+        layout.label(text="Create only — existing levels are kept", icon="LOCKED")
+        source = _active_source(context)
+        roots = generation.source_sets(context.scene, source) if source else []
+        if len(roots) == 1:
+            box = layout.box()
+            box.label(text="Preview (creation counts)")
+            box.operator("lodgen.preview", text="Source").level = -1
+            counts = roots[0].get(generation.TRIANGLES_KEY, [])
+            grid = box.grid_flow(columns=2, align=True)
+            for level, count in enumerate(counts):
+                grid.operator("lodgen.preview", text=f"LOD{level}: {count:,} tri").level = level
 
-# -------------------
-# Registration
-# -------------------
 
 classes = (
     LODGenObject,
@@ -189,20 +172,20 @@ classes = (
     LODGEN_OT_AddSelected,
     LODGEN_OT_RemoveSelected,
     LODGEN_OT_GenerateLODs,
-    LODGEN_PT_MainPanel
+    LODGEN_OT_Preview,
+    LODGEN_PT_MainPanel,
 )
+
 
 def register():
     for cls in classes:
         bpy.utils.register_class(cls)
     bpy.types.Scene.lodgen_props = PointerProperty(type=LODGenProperties)
-    bpy.types.Scene.lodgen_list_index = IntProperty(default=0)
+    bpy.types.Scene.lodgen_list_index = IntProperty(default=0, min=0)
+
 
 def unregister():
+    del bpy.types.Scene.lodgen_list_index
+    del bpy.types.Scene.lodgen_props
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
-    del bpy.types.Scene.lodgen_props
-    del bpy.types.Scene.lodgen_list_index
-
-if __name__ == "__main__":
-    register()

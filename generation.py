@@ -1,0 +1,275 @@
+"""Create-only static LOD generation. Never adopt or replace existing data."""
+
+import math
+import uuid
+from array import array
+
+import bpy
+
+
+SCHEMA_KEY = "_lodgen_schema"
+SOURCE_KEY = "_lodgen_source"
+SET_KEY = "_lodgen_set"
+LEVEL_KEY = "_lodgen_level"
+COUNT_KEY = "_lodgen_count"
+TRIANGLES_KEY = "_lodgen_triangles"
+SCHEMA = "blenderlodgen.static.v1"
+MAX_LEVELS = 8
+UNSUPPORTED_MODIFIERS = {
+    "ARMATURE", "NODES", "CLOTH", "SOFT_BODY", "FLUID",
+    "PARTICLE_SYSTEM", "MESH_SEQUENCE_CACHE", "OCEAN",
+}
+
+
+class GenerationError(ValueError):
+    """A rejected request; existing scene data must remain unchanged."""
+
+
+def _collections(root):
+    yield root
+    for child in root.children:
+        yield from _collections(child)
+
+
+def source_sets(scene, source):
+    return [
+        collection for collection in _collections(scene.collection)
+        if collection.get(SCHEMA_KEY) == SCHEMA
+        and collection.get(SOURCE_KEY) == source
+    ]
+
+
+def triangle_count(mesh):
+    mesh.calc_loop_triangles()
+    return len(mesh.loop_triangles)
+
+
+def _animated(data):
+    animation = data.animation_data
+    return animation and (
+        animation.action or len(animation.drivers) or len(animation.nla_tracks)
+    )
+
+
+def _preflight(context, sources, ratio, count):
+    if context.mode != "OBJECT":
+        raise GenerationError("Switch to Object Mode first; Edit/Sculpt data will not be changed")
+    if not math.isfinite(ratio) or not 0 < ratio <= 1:
+        raise GenerationError("The ratio must be greater than zero and at most one")
+    if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= MAX_LEVELS:
+        raise GenerationError(f"Level count must be between 1 and {MAX_LEVELS}, including LOD0")
+    if not sources:
+        raise GenerationError("Add at least one source mesh")
+    unique = []
+    for source in sources:
+        if source is None or source.type != "MESH":
+            raise GenerationError("Every list entry must reference an existing mesh object")
+        if source in unique:
+            continue
+        if source.get(SET_KEY):
+            raise GenerationError(f"{source.name}: a generated LOD cannot be used as a source")
+        if source.library or source.override_library:
+            raise GenerationError(f"{source.name}: linked/library override objects are not supported")
+        if source_sets(context.scene, source):
+            raise GenerationError(
+                f"{source.name}: a LOD set already exists; existing levels are never overwritten"
+            )
+        if source.name not in context.view_layer.objects or not source.visible_get(view_layer=context.view_layer):
+            raise GenerationError(f"{source.name}: make the source visible in the active view layer")
+        if source.data.shape_keys or _animated(source) or _animated(source.data):
+            raise GenerationError(f"{source.name}: shape keys and animated geometry are not supported")
+        if source.constraints or source.parent_type != "OBJECT":
+            raise GenerationError(f"{source.name}: constraints and bone/vertex parenting are not supported")
+        if source.rigid_body or source.instance_type != "NONE":
+            raise GenerationError(f"{source.name}: physics bodies and object instancing are not supported")
+        unsupported = [modifier.type for modifier in source.modifiers if modifier.type in UNSUPPORTED_MODIFIERS]
+        if unsupported or source.find_armature():
+            raise GenerationError(f"{source.name}: rigs, Geometry Nodes and simulation modifiers are not supported")
+        if not source.data.polygons:
+            raise GenerationError(f"{source.name}: the source has no faces")
+        unique.append(source)
+    return unique
+
+
+class _Staging:
+    """Track only newly allocated IDs, including evaluated and temporary meshes."""
+
+    def __init__(self):
+        self.objects = []
+        self.meshes = []
+        self.collections = []
+        self.committed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exception_type, exception, traceback):
+        if not self.committed:
+            for obj in reversed(self.objects):
+                bpy.data.objects.remove(obj, do_unlink=True)
+            for collection in reversed(self.collections):
+                bpy.data.collections.remove(collection)
+            for mesh in reversed(self.meshes):
+                if mesh.users == 0:
+                    bpy.data.meshes.remove(mesh)
+
+    def collection(self, name, parent):
+        collection = bpy.data.collections.new(name)
+        self.collections.append(collection)
+        parent.children.link(collection)
+        return collection
+
+    def copy_object(self, source, mesh, collection, name):
+        obj = source.copy()
+        self.objects.append(obj)
+        obj.name = name
+        obj.data = mesh
+        obj.use_fake_user = False
+        for modifier_name in list(obj.modifiers.keys()):
+            obj.modifiers.remove(obj.modifiers[modifier_name])
+        obj.animation_data_clear()
+        obj.hide_render = True
+        collection.objects.link(obj)
+        return obj
+
+    def discard_temporary(self, obj, mesh):
+        self.objects.remove(obj)
+        bpy.data.objects.remove(obj, do_unlink=True)
+        if mesh.users != 0:
+            raise RuntimeError("Temporary mesh unexpectedly has users")
+        self.meshes.remove(mesh)
+        bpy.data.meshes.remove(mesh)
+
+
+def _evaluated_mesh(context, obj, staging):
+    context.view_layer.update()
+    depsgraph = context.evaluated_depsgraph_get()
+    mesh = bpy.data.meshes.new_from_object(
+        obj.evaluated_get(depsgraph),
+        preserve_all_data_layers=True,
+        depsgraph=depsgraph,
+    )
+    staging.meshes.append(mesh)
+    mesh.use_fake_user = False
+    positions = array("f", [0.0]) * (3 * len(mesh.vertices))
+    mesh.vertices.foreach_get("co", positions)
+    if not all(math.isfinite(value) for value in positions):
+        raise GenerationError(f"{obj.name}: evaluated geometry contains non-finite coordinates")
+    return mesh
+
+
+def _same_transform(first, second):
+    return all(
+        math.isfinite(a) and math.isfinite(b)
+        and math.isclose(a, b, rel_tol=1e-6, abs_tol=1e-6)
+        for row_a, row_b in zip(first, second)
+        for a, b in zip(row_a, row_b)
+    )
+
+
+def generate(context, sources, ratio=0.5, count=3):
+    """All-or-nothing creation; sources, context and previous results stay intact."""
+    sources = _preflight(context, list(sources), ratio, count)
+    context.view_layer.update()
+    results = []
+    with _Staging() as staging:
+        for source in sources:
+            root = staging.collection(f"LODGen — {source.name}", context.scene.collection)
+            set_id = uuid.uuid4().hex
+            root[SCHEMA_KEY] = SCHEMA
+            root[SOURCE_KEY] = source
+            root[SET_KEY] = set_id
+            root[COUNT_KEY] = count
+            objects = []
+            counts = []
+            previous_mesh = None
+            for level in range(count):
+                if level == 0:
+                    mesh = _evaluated_mesh(context, source, staging)
+                else:
+                    temporary_mesh = previous_mesh.copy()
+                    staging.meshes.append(temporary_mesh)
+                    temporary = staging.copy_object(
+                        source, temporary_mesh, root, "__LODGen_evaluation__"
+                    )
+                    modifier = temporary.modifiers.new("LODGen Decimate", "DECIMATE")
+                    modifier.decimate_type = "COLLAPSE"
+                    # Constant ratio to the previous level, NOT ratio ** level.
+                    modifier.ratio = ratio
+                    modifier.use_collapse_triangulate = True
+                    modifier.use_symmetry = False
+                    mesh = _evaluated_mesh(context, temporary, staging)
+                    staging.discard_temporary(temporary, temporary_mesh)
+                triangles = triangle_count(mesh)
+                if triangles == 0:
+                    raise GenerationError(f"{source.name}: LOD{level} became empty; use a larger ratio")
+                if counts and triangles > counts[-1]:
+                    raise GenerationError(f"{source.name}: LOD{level} unexpectedly increased triangle count")
+                collection = staging.collection(f"{source.name} — LOD{level}", root)
+                obj = staging.copy_object(source, mesh, collection, f"{source.name}_LOD{level}")
+                obj[SET_KEY] = set_id
+                obj[LEVEL_KEY] = level
+                context.view_layer.update()
+                if not _same_transform(obj.matrix_world, source.matrix_world):
+                    raise GenerationError(f"{source.name}: could not preserve the source world transform")
+                # Source remains the visible/rendered baseline. Preview is a
+                # separate explicit action, local to the active view layer.
+                for view_layer in context.scene.view_layers:
+                    obj.hide_set(True, view_layer=view_layer)
+                objects.append(obj)
+                counts.append(triangles)
+                previous_mesh = mesh
+            root[TRIANGLES_KEY] = counts
+            results.append((source, root, objects))
+        staging.committed = True
+    return results
+
+
+def _visible_collection_path(layer_collection, collections):
+    if layer_collection.exclude or layer_collection.hide_viewport or layer_collection.collection.hide_viewport:
+        return False
+    return layer_collection.collection in collections or any(
+        _visible_collection_path(child, collections) for child in layer_collection.children
+    )
+
+
+def preview(context, source, level):
+    """Show an owned snapshot or the source in this view layer, never for render."""
+    if context.mode != "OBJECT":
+        raise GenerationError("Switch to Object Mode before previewing a level")
+    if source is None or source.name not in context.view_layer.objects:
+        raise GenerationError("The source is not available in the active view layer")
+    roots = source_sets(context.scene, source)
+    if len(roots) != 1:
+        raise GenerationError("Expected one LOD set for this source")
+    root = roots[0]
+    objects = [
+        obj for obj in root.all_objects
+        if obj.get(SET_KEY) == root.get(SET_KEY)
+        and isinstance(obj.get(LEVEL_KEY), int)
+    ]
+    if level == -1:
+        target = source
+    else:
+        matches = [obj for obj in objects if obj.get(LEVEL_KEY) == level]
+        if len(matches) != 1:
+            raise GenerationError("The requested level is missing or ambiguous; no visibility was changed")
+        target = matches[0]
+    if (
+        target.name not in context.view_layer.objects or target.hide_viewport or target.hide_select
+        or not _visible_collection_path(context.view_layer.layer_collection, target.users_collection)
+    ):
+        raise GenerationError("Enable the target object/collection in the active view layer first")
+    # Match Blender's own object-add behavior in an isolated 3D viewport.
+    viewport = context.space_data
+    if viewport and viewport.type == "VIEW_3D" and viewport.local_view:
+        target.local_view_set(viewport, True)
+    for obj in context.selected_objects:
+        obj.select_set(False, view_layer=context.view_layer)
+    for obj in objects:
+        if obj.name in context.view_layer.objects:
+            obj.hide_set(obj != target, view_layer=context.view_layer)
+    source.hide_set(source != target, view_layer=context.view_layer)
+    target.select_set(True, view_layer=context.view_layer)
+    context.view_layer.objects.active = target
+    return target

@@ -106,10 +106,10 @@ jobs:
       - name: Validate built ZIP
         run: blender --background --factory-startup --command extension validate dist/*.zip
 
-      - name: Check package contents and registration
+      - name: Check package, registration and generation regressions
         run: |
           blender --background --factory-startup --disable-autoexec --python-exit-code 1 \
-            --python scripts/check_package.py -- dist/*.zip --register
+            --python scripts/check_package.py -- dist/*.zip --register --tests
 
       - name: Upload installable ZIP
         if: matrix.publish

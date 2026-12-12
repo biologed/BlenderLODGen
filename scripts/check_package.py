@@ -9,6 +9,7 @@ import importlib
 from pathlib import Path
 import tempfile
 import tomllib
+import unittest
 import zipfile
 
 
@@ -57,7 +58,7 @@ def check_package(archive_path):
     return manifest
 
 
-def check_registration(archive_path, manifest):
+def check_registration(archive_path, manifest, *, run_tests=False):
     import bpy
 
     if not bpy.app.background or bpy.data.filepath:
@@ -85,6 +86,17 @@ def check_registration(archive_path, manifest):
                 after_properties = set(bpy.types.Scene.bl_rna.properties.keys())
                 if after_properties != before_properties:
                     raise RuntimeError("Registration cycle left changed Scene properties")
+            if run_tests:
+                addon.register()
+                try:
+                    suite = unittest.defaultTestLoader.discover(str(ROOT / "tests"), pattern="test_*.py")
+                    if suite.countTestCases() == 0:
+                        raise RuntimeError("No generation tests were discovered")
+                    result = unittest.TextTestRunner(verbosity=2).run(suite)
+                    if not result.wasSuccessful():
+                        raise RuntimeError("Generation regression tests failed")
+                finally:
+                    addon.unregister()
         finally:
             sys.path.remove(directory)
             for name in list(sys.modules):
@@ -92,19 +104,23 @@ def check_registration(archive_path, manifest):
                     del sys.modules[name]
 
     print(f"Registration/unregistration passed twice in Blender {bpy.app.version_string}")
-    print("LOD generation and visual quality were not tested.")
+    if not run_tests:
+        print("LOD generation and visual quality were not tested.")
+    else:
+        print("Synthetic generation regressions passed; visual asset quality was not tested.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path, help="ZIP produced by Blender's extension build command")
     parser.add_argument("--register", action="store_true", help="Also test registration; requires background Blender")
+    parser.add_argument("--tests", action="store_true", help="Run synthetic generation regressions from tests/ in background Blender")
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else sys.argv[1:]
     args = parser.parse_args(argv)
     archive_path = args.archive.resolve()
     manifest = check_package(archive_path)
-    if args.register:
-        check_registration(archive_path, manifest)
+    if args.register or args.tests:
+        check_registration(archive_path, manifest, run_tests=args.tests)
 
 
 if __name__ == "__main__":

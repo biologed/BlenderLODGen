@@ -1,14 +1,14 @@
 schema_version = "1.0.0"
 
 id = "lod_gen"
-version = "0.0.5"
+version = "0.1.0"
 name = "LODGen"
-tagline = "Generate LODs for Games in 3 Clicks or Less"
-maintainer = "F1dg3t"
+tagline = "Create editable static LODs without overwriting existing work"
+maintainer = "biologed"
 type = "add-on"
 
 # # Optional: link to documentation, support, source files, etc
-website = "https://github.com/F1dg3tXD/LODGen"
+website = "https://github.com/biologed/BlenderLODGen"
 
 # # Optional: tag list defined by Blender and server, see:
 # # https://docs.blender.org/manual/en/dev/advanced/extensions/tags.html
@@ -35,6 +35,7 @@ license = [
 [build]
 paths = [
   "__init__.py",
+  "generation.py",
   "main.py",
   "LICENSE",
 ]

@@ -2,38 +2,38 @@
 
 [![Build extension](https://github.com/biologed/BlenderLODGen/actions/workflows/build.yml/badge.svg)](https://github.com/biologed/BlenderLODGen/actions/workflows/build.yml)
 
-Fork of [F1dg3tXD/LODGen](https://github.com/F1dg3tXD/LODGen), with automated Blender Extension packaging.
-The manifest requires Blender **4.5 or newer**; CI builds and checks registration on **4.5.1** and **5.3.1**.
+Fork of [F1dg3tXD/LODGen](https://github.com/F1dg3tXD/LODGen), with create-only static LOD generation and automated Blender Extension packaging.
+The manifest requires Blender **4.5 or newer**; CI builds, checks registration and runs synthetic generation regressions on **4.5.1** and **5.3.1**.
 Blender 6 is not currently tested.
 
 **LODGen** is a Blender addon designed to simplify Level of Detail (LOD) creation for game assets.
-Quickly generate multiple LOD meshes with progressive decimation — all within Blender’s 3D View, no complex setup required.
+Create independent editable LOD snapshots using Blender's built-in Decimate modifier.
 
 > [!WARNING]
-> The generator is still the upstream 0.0.5 implementation. It can delete unrelated objects
-> in a collection matching the source object's base name, drops object transforms, and
-> reduces later levels more aggressively than simple halving. Work on a copy.
-> A successful package build/registration check does not establish safe generation or visual quality.
+> Version 0.1.0 is a **create-only safety baseline for static meshes**, not an automatic retopology or export solution.
+> Existing generated sets are never overwritten, even if they appear unedited.
+> Per-part simplification, controlled regeneration and visual checks on real assets are still separate work.
+> Inspect silhouettes, thin parts, UVs and shading before accepting any generated level.
 
 ---
 
-## Generate LODs for Games in 3 Clicks or Less
-### ***Yes, I counted :skull:***
+## Safe static LOD creation
 
-Select your meshes, add them to the list, and hit generate. That’s it.
+Select source meshes in Object Mode, add them to the list, then create a new LOD set.
 
 ---
 
 ## Features
 
-- Add multiple objects to the LOD generation list with one click  
-- Control decimation scale per LOD step via a simple slider  
-- Set number of LOD iterations (default: 6)  
-- Creates a hidden source and an evaluated LOD0 mesh
-- Generates LOD0 as a clean base with modifiers applied  
-- Automatically creates and reuses dedicated LOD collections per object  
-- Uses Blender's built-in Decimate modifier for reduced levels
-- Seamless workflow integration in the 3D View **N-panel** under the **Create** tab  
+- Batch creation, with preflight of the entire list before allocating output.
+- Constant ratio to the previous level: `0.5` targets `100% → 50% → 25% → 12.5%`, not `100% → 50% → 12.5%`.
+- Three levels by default, including LOD0; one to eight levels are supported.
+- Separate editable meshes, preserving object transforms, parenting, material overrides and data layers.
+- LOD0 uses the viewport-evaluated mesh at the current frame, not render-only modifier settings.
+  Source modifiers and source geometry are not applied or edited.
+- Ownership uses metadata and a source datablock reference, never collection names or stripped `.001` suffixes.
+- All newly created data is rolled back if any source fails; temporary meshes are removed on success.
+- Explicit Source/LOD viewport preview in **N → Create → LODGen**.
 
 ---
 
@@ -52,12 +52,35 @@ This fork currently keeps the upstream extension ID, `lod_gen`; it replaces the 
 
 ## Usage
 
-1. Select the mesh objects you want to create LODs for.  
-2. Click **Add Selected Objects** in the LODGen panel (3D View → Sidebar → Create → LODGen).  
-3. Adjust **Decimation Scale** and **Iterations** as desired (default 0.5 scale, 6 iterations).  
-4. Hit **Generate LODs** and watch the magic happen.  
+1. In **Object Mode**, select visible static source meshes.
+2. Click **Add Selected Meshes** in **3D View → Sidebar → Create → LODGen**.
+3. Set **Ratio to Previous** and **Levels (Including LOD0)**; defaults are `0.5` and `3`.
+4. Click **Create New LOD Sets**.
+5. Select an entry in the list and use **Source** or **LOD0/LOD1/…** under **Preview**.
 
-Generated levels appear in dedicated collections. See the warning above before generating or regenerating LODs.
+Creation leaves source geometry, materials, transforms, selection and visibility unchanged.
+Snapshots are grouped under `LODGen — <source name>` and initially hidden in every view layer.
+They are disabled for rendering: the original keeps its previous render visibility.
+Preview shows/selects a level only in the active view layer; it never changes render flags.
+In Local View, the shown target is included in that viewport's isolation.
+Triangle labels are counts recorded at creation, not live statistics after hand editing.
+Use **Source** to return to the original before editing it.
+
+### Existing sets and limitations
+
+- If any requested source already has a set owned by this fork, the **whole request is refused**.
+  Hand edits are protected by not replacing existing levels at all, not by guessing whether they changed.
+- Old upstream LODGen collections and unrelated objects are not adopted, cleared or migrated.
+- After editing a source, its snapshots do not update automatically. Controlled per-level rebuild is not implemented yet.
+  Manually remove an old set only if you intend to discard it and its edits; keep a copy when needed.
+- Sources must be local, visible static meshes. Shape keys, animated data, constraints, rigs,
+  Geometry Nodes, simulation modifiers, library overrides, physics bodies, instancing and bone/vertex parenting
+  are rejected instead of silently baking unsupported behavior.
+- Other supported modifiers are evaluated at the current frame. The snapshots are not live modifier stacks;
+  animation through external modifier dependencies is not preserved or comprehensively diagnosed.
+- Ratios are targets, not a visual-quality guarantee or an exact budget for every topology.
+  Decimate can lose small islands or thin details; component-specific protection is not implemented yet.
+- This version does not merge materials, bake textures, create colliders, save `.blend` files or export to a game engine.
 
 ---
 
@@ -69,15 +92,16 @@ Create a `dist/` directory if it does not exist, then use Blender's own extensio
 ```shell
 blender --background --factory-startup --command extension validate .
 blender --background --factory-startup --command extension build --source-dir . --output-dir dist
-blender --background --factory-startup --command extension validate dist/lod_gen-0.0.5.zip
-blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/check_package.py -- dist/lod_gen-0.0.5.zip --register
+blender --background --factory-startup --command extension validate dist/lod_gen-0.1.0.zip
+blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/check_package.py -- dist/lod_gen-0.1.0.zip --register --tests
 ```
 
-Replace `0.0.5` with the version in `blender_manifest.toml` when it changes.
+Replace `0.1.0` with the version in `blender_manifest.toml` when it changes.
 The `[build].paths` list controls the package contents; add new runtime modules/assets there.
 The installer excludes repository metadata, CI scripts and build output.
-The check imports the built ZIP from a temporary directory, registers/unregisters twice,
-and does not open or save a user `.blend` or preferences.
+The check imports the built ZIP from a temporary directory and registers/unregisters twice.
+With `--tests`, it also runs synthetic scenes from `tests/`, covering budgets, data preservation,
+ownership, rollback, context guards and preview behavior. It never opens or saves a user `.blend` or preferences.
 
 ### GitHub Actions and releases
 
@@ -94,12 +118,13 @@ For a new release, update the version in `blender_manifest.toml` (and the legacy
 in `__init__.py` while it remains), then commit and push those changes before tagging. For example:
 
 ```shell
-git tag v0.0.6
-git push origin v0.0.6
+git tag v0.1.1
+git push origin v0.1.1
 ```
 
 If GitHub has disabled workflows in the fork, enable them in its **Actions** tab first.
-These checks cover packaging and registration, not LOD geometry, viewport appearance or export compatibility.
+These checks cover packaging, registration and synthetic generation behavior, not real-asset visual quality,
+interactive Undo/Redo or export compatibility.
 
 ---
 
