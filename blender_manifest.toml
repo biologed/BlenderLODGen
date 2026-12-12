@@ -29,3 +29,12 @@ license = [
 #   "2002-2024 Developer Name",
 #   "1998 Company Name",
 # ]
+
+# The manifest is included automatically by Blender. Keep CI, tests and local
+# build output out of the installable extension.
+[build]
+paths = [
+  "__init__.py",
+  "main.py",
+  "LICENSE",
+]

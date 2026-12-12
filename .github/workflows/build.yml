@@ -1,0 +1,133 @@
+name: Build extension
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build:
+    name: Blender ${{ matrix.version }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: "4.5.1"
+            series: "4.5"
+            sha256: "085a7ed4ed80c3cb66783bad76f236f39897de5d33884abd133e0c6db94c0f14"
+            publish: false
+          - version: "5.3.1"
+            series: "5.3"
+            sha256: "32949925325bb85ee4273ea4c05841aa7abad81c5549c1543409f6824bc182fe"
+            publish: true
+    outputs:
+      artifact-name: ${{ steps.package.outputs.filename }}
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      BLENDER_VERSION: ${{ matrix.version }}
+      BLENDER_SERIES: ${{ matrix.series }}
+      BLENDER_SHA256: ${{ matrix.sha256 }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Blender runtime libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            libegl1 libgl1 libsm6 libxfixes3 libxi6 libxkbcommon0 libxrender1 libxxf86vm1
+
+      - name: Download verified Blender release
+        run: |
+          archive="$RUNNER_TEMP/blender.tar.xz"
+          curl --fail --location --retry 3 \
+            "https://download.blender.org/release/Blender${BLENDER_SERIES}/blender-${BLENDER_VERSION}-linux-x64.tar.xz" \
+            --output "$archive"
+          printf '%s  %s\n' "$BLENDER_SHA256" "$archive" | sha256sum --check -
+          mkdir -p "$RUNNER_TEMP/blender"
+          tar --extract --xz --file "$archive" --directory "$RUNNER_TEMP/blender" --strip-components=1
+          echo "$RUNNER_TEMP/blender" >> "$GITHUB_PATH"
+
+      - name: Validate source manifest
+        run: blender --background --factory-startup --command extension validate .
+
+      - name: Check release tag matches manifest version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import tomllib
+
+          manifest = tomllib.loads(pathlib.Path("blender_manifest.toml").read_text(encoding="utf-8"))
+          expected = f"v{manifest['version']}"
+          actual = os.environ["GITHUB_REF_NAME"]
+          if actual != expected:
+              raise SystemExit(f"Release tag {actual!r} must match manifest version: {expected!r}")
+          PY
+
+      - name: Build installable ZIP
+        id: package
+        run: |
+          mkdir -p dist
+          blender --background --factory-startup --command extension build --source-dir . --output-dir dist
+          archives=(dist/*.zip)
+          test "${#archives[@]}" -eq 1
+          test -f "${archives[0]}"
+          printf 'filename=%s\n' "$(basename "${archives[0]}")" >> "$GITHUB_OUTPUT"
+
+      - name: Validate built ZIP
+        run: blender --background --factory-startup --command extension validate dist/*.zip
+
+      - name: Check package contents and registration
+        run: |
+          blender --background --factory-startup --disable-autoexec --python-exit-code 1 \
+            --python scripts/check_package.py -- dist/*.zip --register
+
+      - name: Upload installable ZIP
+        if: matrix.publish
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/*.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish tagged release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Download tested ZIP without unpacking it
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build.outputs.artifact-name }}
+          path: dist
+          skip-decompress: true
+
+      - name: Publish ZIP and checksum
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum -- *.zip > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" ./*.zip SHA256SUMS \
+            --verify-tag --generate-notes --title "LODGen $GITHUB_REF_NAME"
