@@ -1,17 +1,230 @@
 import json
 import math
+import textwrap
+from contextlib import contextmanager
 
 import bpy
+from bpy.app.handlers import persistent
 from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
 from bpy.types import Operator, Panel, PropertyGroup, UIList
 
 from . import generation
 from . import rebuild as rebuilding
 from . import simplify
+from . import budgets
+
+
+_sync_depth = 0
+
+
+@contextmanager
+def _quiet_updates():
+    global _sync_depth
+    _sync_depth += 1
+    try:
+        yield
+    finally:
+        _sync_depth -= 1
+
+
+def _root(entry):
+    source = entry.object_ref
+    roots = generation.source_sets(entry.id_data, source) if source else []
+    return roots[0] if len(roots) == 1 else None
+
+
+def _level_count(entry):
+    root = _root(entry)
+    count = root.get(generation.COUNT_KEY) if root else entry.id_data.lodgen_props.iterations
+    return count if type(count) is int and 1 <= count <= generation.MAX_LEVELS else 0
+
+
+def _level_object(entry, level):
+    if level == -1:
+        return entry.object_ref
+    root = _root(entry)
+    if root is not None:
+        try:
+            obj = generation.level_object(root, level)
+            return obj if obj.type == "MESH" else None
+        except generation.GenerationError:
+            pass
+    return None
+
+
+def _active_level(entry):
+    index = entry.level_index if entry else -1
+    return entry.levels[index] if entry and 0 <= index < len(entry.levels) else None
+
+
+def _saved_budget(obj, default):
+    if obj is None:
+        return default
+    try:
+        if generation.BUDGET_KEY in obj:
+            return budgets.Budget.decode(obj[generation.BUDGET_KEY])
+        if "_lodgen_rebuild_ratio" in obj:
+            return budgets.Budget(obj["_lodgen_rebuild_ratio"]).validate()
+        report = json.loads(obj.get(generation.REDUCTION_KEY, "{}"))
+        if not isinstance(report, dict):
+            raise ValueError("Invalid reduction report")
+        if report.get("input_triangles", 0) > 0:
+            if default.requested(report["input_triangles"], 0) == report["requested_triangles"]:
+                # Integer requests such as floor(28003 * .5) do not encode the
+                # original fraction exactly. Retain the known default if it
+                # reproduces that request, rather than displaying 49.998%.
+                return default
+            return budgets.Budget(report["requested_triangles"] / report["input_triangles"]).validate()
+    except (ValueError, KeyError, TypeError):
+        pass
+    return default
+
+
+def _sync_levels(entry, *, reset=False):
+    """Synchronize UI data only, outside draw; never write a mesh or owned metadata."""
+    props = entry.id_data.lodgen_props
+    count = _level_count(entry)
+    with _quiet_updates():
+        if reset:
+            entry.levels.clear()
+        initializing = not entry.levels
+        root = _root(entry)
+        default = budgets.Budget(props.decimation_scale)
+        saved = [
+            _saved_budget(_level_object(entry, level), default) for level in range(1, count)
+        ]
+        if not entry.levels:
+            entry.from_lod0 = bool(saved) and all(budget.from_lod0 for budget in saved)
+        while len(entry.levels) > count + 1:
+            entry.levels.remove(len(entry.levels) - 1)
+        while len(entry.levels) < count + 1:
+            row = entry.levels.add()
+            row.level = len(entry.levels) - 2
+            row.remaining_percent = 100
+            if row.level < 1:
+                continue
+            budget = saved[row.level - 1]
+            ratio = budget.ratio
+            if root is None and entry.from_lod0:
+                ratio = props.decimation_scale ** row.level
+            elif budget.from_lod0 != entry.from_lod0:
+                # Mixed-basis API/legacy sets cannot always be expressed by one
+                # checkbox. Show a conservative editable request, not a rebuild.
+                obj = _level_object(entry, row.level)
+                previous = _level_object(entry, row.level - 1)
+                baseline = _level_object(entry, 0)
+                if obj and previous and baseline:
+                    basis_count = generation.triangle_count(baseline.data if budget.from_lod0 else previous.data)
+                    ui_count = generation.triangle_count(baseline.data if entry.from_lod0 else previous.data)
+                    ratio = min(1.0, basis_count * ratio / max(1, ui_count))
+                entry.ui_message = "Mixed saved budget bases: review imported percentages before rebuilding"
+            row.remaining_percent = 100 * ratio
+            row.budget_edited = root is not None
+        entry.level_index = min(entry.level_index, max(0, len(entry.levels) - 1))
+        if initializing and bpy.context.scene == entry.id_data:
+            active = bpy.context.view_layer.objects.active
+            for row in entry.levels:
+                if active is not None and _level_object(entry, row.level) == active:
+                    entry.level_index = row.level + 1
+                    break
+
+
+def _source_changed(entry, context):
+    if _sync_depth:
+        return
+    with _quiet_updates():
+        entry.from_lod0 = False
+        entry.level_index = 0
+        entry.ui_message = ""
+        entry.levels.clear()
+    _sync_levels(entry)
+
+
+def _percent_changed(row, context):
+    if not _sync_depth:
+        row.budget_edited = True
+
+
+def _basis_changed(entry, context):
+    if _sync_depth:
+        return
+    entry.ui_message = ""
+    try:
+        ratios = budgets.convert(
+            [row.remaining_percent / 100 for row in entry.levels if row.level > 0],
+            to_lod0=entry.from_lod0,
+        )
+    except ValueError as error:
+        with _quiet_updates():
+            entry.from_lod0 = not entry.from_lod0
+        entry.ui_message = str(error)
+        return
+    with _quiet_updates():
+        for row, ratio in zip((row for row in entry.levels if row.level > 0), ratios):
+            row.remaining_percent = ratio * 100
+
+
+def _defaults_changed(props, context):
+    if _sync_depth:
+        return
+    with _quiet_updates():
+        for entry in props.objects:
+            if _root(entry) is not None:
+                continue
+            for row in entry.levels:
+                if row.level > 0 and not row.budget_edited:
+                    ratio = props.decimation_scale ** row.level if entry.from_lod0 else props.decimation_scale
+                    row.remaining_percent = 100 * ratio
+
+
+def _count_changed(props, context):
+    if not _sync_depth:
+        for entry in props.objects:
+            _sync_levels(entry)
+
+
+def _preview_selection(entry, context):
+    if _sync_depth or context is None or context.scene != entry.id_data:
+        return
+    row = _active_level(entry)
+    if row is None:
+        return
+    entry.ui_message = ""
+    if _root(entry) is None:
+        return  # Planned rows do not yet have viewport objects.
+    try:
+        generation.preview(context, entry.object_ref, row.level)
+    except generation.GenerationError as error:
+        entry.ui_message = str(error)
+
+
+def _source_index_changed(scene, context):
+    if not _sync_depth:
+        entry = _active_entry(context) if context and context.scene == scene else None
+        if entry:
+            _sync_levels(entry)
+            _preview_selection(entry, context)
+
+
+class LODGenLevel(PropertyGroup):
+    level: IntProperty(default=-1, min=-1, max=generation.MAX_LEVELS - 1)
+    remaining_percent: FloatProperty(
+        name="Remaining (%)", subtype="PERCENTAGE", default=50, min=0, max=100, precision=2,
+        description="Target remaining triangles, not protection-group weights; only applied on creation or confirmed rebuild",
+        update=_percent_changed,
+    )
+    budget_edited: BoolProperty(default=False, options={"HIDDEN"})
 
 
 class LODGenObject(PropertyGroup):
-    object_ref: PointerProperty(name="Object", type=bpy.types.Object)
+    object_ref: PointerProperty(name="Object", type=bpy.types.Object, update=_source_changed)
+    levels: CollectionProperty(type=LODGenLevel)
+    level_index: IntProperty(default=0, min=0, update=_preview_selection)
+    from_lod0: BoolProperty(
+        name="Budgets Relative to LOD0", default=False, update=_basis_changed,
+        description="Calculate each target from LOD0, while still reducing the previous LOD; converts nominal percentages without rebuilding",
+    )
+    ui_message: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
     profile: EnumProperty(name="Profile", items=simplify.PROFILES, default="GENERAL")
     protected_group: StringProperty(
         name="Protect Group",
@@ -43,11 +256,12 @@ def _entry_settings(entry):
 class LODGenProperties(PropertyGroup):
     objects: CollectionProperty(type=LODGenObject)
     decimation_scale: FloatProperty(
-        name="Ratio to Previous",
-        description="Remaining triangles relative to the previous level: 0.5 gives 100%, 50%, 25%, 12.5%",
+        name="Default New-Level Ratio",
+        description="Seed unedited budgets for new sets; individual percentages are edited in the level list",
         default=0.5,
         min=0.01,
         max=1.0,
+        update=_defaults_changed,
     )
     iterations: IntProperty(
         name="Levels (Including LOD0)",
@@ -55,14 +269,7 @@ class LODGenProperties(PropertyGroup):
         default=3,
         min=1,
         max=generation.MAX_LEVELS,
-    )
-    rebuild_level: IntProperty(
-        name="Target LOD", default=1, min=1, max=generation.MAX_LEVELS - 1,
-        description="Only this derived level will be replaced; LOD0 is protected",
-    )
-    rebuild_ratio: FloatProperty(
-        name="Rebuild Ratio", default=0.5, min=0.01, max=1.0,
-        description="Remaining triangles relative to the previous level, including its hand edits",
+        update=_count_changed,
     )
 
 
@@ -79,12 +286,64 @@ def _active_entry(context):
     return None
 
 
+def _level_budget(entry, row):
+    try:
+        return budgets.Budget(row.remaining_percent / 100, entry.from_lod0).validate()
+    except ValueError as error:
+        raise generation.GenerationError(str(error)) from error
+
+
+def _selected_state(context):
+    entry = _active_entry(context)
+    row = _active_level(entry)
+    if entry is None or entry.object_ref is None or row is None or row.level < 1:
+        raise generation.GenerationError("Select an existing derived LOD in the level list")
+    return json.dumps([
+        entry.object_ref.as_pointer(), row.level, _level_budget(entry, row).encoded(),
+        _entry_settings(entry).encoded(),
+    ])
+
+
 class LODGEN_UL_ObjectList(UIList):
     def draw_item(self, context, layout, data, item, icon,
                   active_data, active_propname, index):
         obj = item.object_ref
         layout.label(text=obj.name if obj else "<missing>", icon="MESH_DATA")
         layout.prop(item, "profile", text="")
+
+
+class LODGEN_UL_LevelList(UIList):
+    def draw_item(self, context, layout, data, item, icon,
+                  active_data, active_propname, index):
+        obj = _level_object(data, item.level)
+        name = "Source" if item.level == -1 else f"LOD{item.level}"
+        row = layout.row()
+        row.label(text=name, icon="LOCKED" if item.level < 1 else "MESH_DATA")
+        if obj and obj.type == "MESH":
+            suffix = " + modifiers" if obj.modifiers else ""
+            row.label(text=f"{generation.triangle_count(obj.data):,} tri{suffix}")
+        elif _root(data) is not None:
+            row.label(text="Missing / ambiguous", icon="ERROR")
+        elif item.level > 0:
+            basis = "LOD0" if data.from_lod0 else "prev."
+            row.label(text=f"{item.remaining_percent:.3g}% {basis} · planned")
+        else:
+            row.label(text="Snapshot · planned")
+
+
+class LODGEN_OT_RefreshLevels(Operator):
+    bl_idname = "lodgen.refresh_levels"
+    bl_label = "Refresh Level List"
+    bl_description = "Read the owned levels without replacing meshes or existing budget settings"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return _active_entry(context) is not None
+
+    def execute(self, context):
+        _sync_levels(_active_entry(context))
+        return {"FINISHED"}
 
 
 class LODGEN_OT_AddSelected(Operator):
@@ -142,6 +401,8 @@ class LODGEN_OT_GenerateLODs(Operator):
     def execute(self, context):
         props = context.scene.lodgen_props
         try:
+            for entry in props.objects:
+                _sync_levels(entry)
             results = generation.generate(
                 context,
                 [item.object_ref for item in props.objects],
@@ -150,6 +411,11 @@ class LODGEN_OT_GenerateLODs(Operator):
                 settings_by_source={
                     item.object_ref: _entry_settings(item) for item in props.objects
                     if item.object_ref is not None
+                },
+                budgets_by_source={
+                    entry.object_ref: [
+                        _level_budget(entry, row) for row in entry.levels if row.level > 0
+                    ] for entry in props.objects if entry.object_ref is not None
                 },
             )
         except generation.GenerationError as error:
@@ -164,7 +430,7 @@ class LODGEN_OT_GenerateLODs(Operator):
             if json.loads(obj[generation.REDUCTION_KEY])["limited"]
         ]
         if limited:
-            self.report({"WARNING"}, f"{len(limited)} level(s) kept extra triangles for protection or minimum mesh size")
+            self.report({"WARNING"}, f"{len(limited)} level(s) could not reach their requested budgets; inspect reduction metadata")
         if any(
             json.loads(obj[generation.REDUCTION_KEY]).get("appearance_unhandled")
             for _, _, levels in results for obj in levels[1:]
@@ -191,6 +457,11 @@ class LODGEN_OT_Preview(Operator):
         except generation.GenerationError as error:
             self.report({"WARNING"}, str(error))
             return {"CANCELLED"}
+        entry = _active_entry(context)
+        _sync_levels(entry)
+        with _quiet_updates():
+            entry.level_index = self.level + 1
+            entry.ui_message = ""
         return {"FINISHED"}
 
 
@@ -202,7 +473,10 @@ class LODGEN_OT_Rebuild(Operator):
     bl_options = {"UNDO"}
 
     level: IntProperty(default=1, min=1, max=generation.MAX_LEVELS - 1)
-    ratio: FloatProperty(default=0.5, min=0.01, max=1.0)
+    ratio: FloatProperty(default=0.5, min=0, max=1.0)
+    from_lod0: BoolProperty(default=False)
+    use_selected: BoolProperty(default=False, options={"HIDDEN", "SKIP_SAVE"})
+    selection_key: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
     confirm_replace: BoolProperty(
         name="Discard mesh edits on this LOD",
         default=False, options={"SKIP_SAVE"},
@@ -212,6 +486,8 @@ class LODGEN_OT_Rebuild(Operator):
     target_label: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
     current_triangles: IntProperty(options={"HIDDEN", "SKIP_SAVE"})
     input_triangles: IntProperty(options={"HIDDEN", "SKIP_SAVE"})
+    basis_triangles: IntProperty(options={"HIDDEN", "SKIP_SAVE"})
+    requested_triangles: IntProperty(options={"HIDDEN", "SKIP_SAVE"})
     recipe_label: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
 
     @classmethod
@@ -222,9 +498,17 @@ class LODGEN_OT_Rebuild(Operator):
         self.confirm_replace = False
         self.request_token = ""
         try:
+            if self.use_selected:
+                self.selection_key = _selected_state(context)
+                entry = _active_entry(context)
+                row = _active_level(entry)
+                self.level = row.level
+                self.ratio = row.remaining_percent / 100
+                self.from_lod0 = entry.from_lod0
             plan = rebuilding.prepare(
                 context, _active_source(context), self.level, self.ratio,
                 settings=_entry_settings(_active_entry(context)),
+                from_lod0=self.from_lod0,
             )
         except generation.GenerationError as error:
             self.report({"WARNING"}, str(error))
@@ -234,6 +518,8 @@ class LODGEN_OT_Rebuild(Operator):
         self.target_label = plan.target_name
         self.current_triangles = plan.current_triangles
         self.input_triangles = plan.input_triangles
+        self.basis_triangles = plan.basis_triangles
+        self.requested_triangles = plan.requested_triangles
         self.recipe_label = plan.recipe
         return context.window_manager.invoke_props_dialog(self, width=460)
 
@@ -246,7 +532,11 @@ class LODGEN_OT_Rebuild(Operator):
         layout.label(text=f"Profile: {recipe.get('profile', 'GENERAL')}")
         if recipe.get("protected_group"):
             layout.label(text=f"Fixed vertices: {recipe['protected_group']}")
-        layout.label(text=f"Ratio: {self.ratio:.1%} — target about {int(self.input_triangles * self.ratio):,} tri")
+        basis = "LOD0" if self.from_lod0 else f"LOD{self.level - 1}"
+        layout.label(text=f"Budget: {self.ratio:.3%} of {basis} ({self.basis_triangles:,} tri)")
+        layout.label(text=f"Requested target: {self.requested_triangles:,} tri")
+        if self.requested_triangles > self.input_triangles:
+            layout.label(text="Above available input: no upsampling or detail restoration.", icon="ERROR")
         layout.label(text="Protection can keep more triangles than the target.")
         layout.label(text="Source, LOD0 and other levels will not be rebuilt.")
         layout.label(text="Selected mesh edits, UVs and normals will be replaced.", icon="ERROR")
@@ -254,10 +544,15 @@ class LODGEN_OT_Rebuild(Operator):
 
     def execute(self, context):
         try:
+            if self.use_selected and (
+                not self.selection_key or self.selection_key != _selected_state(context)
+            ):
+                raise generation.GenerationError("Selection or budget changed; reopen the confirmation dialog")
             result = rebuilding.rebuild(
                 context, _active_source(context), self.level, self.ratio,
                 confirmed=self.confirm_replace, token=self.request_token,
                 settings=_entry_settings(_active_entry(context)),
+                from_lod0=self.from_lod0,
             )
         except generation.GenerationError as error:
             self.report({"WARNING"}, str(error))
@@ -291,61 +586,99 @@ class LODGEN_PT_MainPanel(Panel):
         layout = self.layout
         props = context.scene.lodgen_props
         row = layout.row()
-        row.template_list("LODGEN_UL_ObjectList", "", props, "objects", context.scene, "lodgen_list_index")
+        row.template_list(
+            "LODGEN_UL_ObjectList", "", props, "objects", context.scene, "lodgen_list_index", rows=3,
+        )
         column = row.column(align=True)
         column.operator("lodgen.add_selected", icon="ADD", text="")
         column.operator("lodgen.remove_selected", icon="REMOVE", text="")
         entry = _active_entry(context)
         source = entry.object_ref if entry else None
         if entry and source:
-            box = layout.box()
-            box.label(text="Recipe for this source entry")
-            box.prop(entry, "profile")
-            box.prop(entry, "surface_transfer")
-            if entry.profile == "HARD_SURFACE":
-                box.prop(entry, "planar_angle")
-            if entry.profile != "GENERAL":
-                box.prop(entry, "bounds_error_percent")
-            box.prop_search(entry, "protected_group", source, "vertex_groups")
-            box.label(text="Protection weights: 1 = fixed, 0 = free")
-            box.label(text="Applies to creation / next confirmed rebuild")
-        layout.prop(props, "decimation_scale")
-        layout.prop(props, "iterations")
-        layout.operator("lodgen.generate_lods", icon="MOD_DECIM")
-        layout.label(text="Create only — existing levels are kept", icon="LOCKED")
-        roots = generation.source_sets(context.scene, source) if source else []
-        if len(roots) == 1:
-            box = layout.box()
-            box.label(text="Preview (creation counts)")
-            box.operator("lodgen.preview", text="Source").level = -1
-            counts = roots[0].get(generation.TRIANGLES_KEY, [])
-            grid = box.grid_flow(columns=2, align=True)
-            for level, count in enumerate(counts):
-                grid.operator("lodgen.preview", text=f"LOD{level}: {count:,} tri").level = level
-            if len(counts) > 1:
+            root = _root(entry)
+            if root is None:
                 box = layout.box()
-                box.label(text="Rebuild one derived level")
-                box.prop(props, "rebuild_level")
-                box.prop(props, "rebuild_ratio")
-                inputs = [
-                    obj for obj in roots[0].all_objects
-                    if obj.get(generation.SET_KEY) == roots[0].get(generation.SET_KEY)
-                    and obj.get(generation.LEVEL_KEY) == props.rebuild_level - 1
-                ]
-                if entry and len(inputs) == 1:
-                    box.prop_search(entry, "protected_group", inputs[0], "vertex_groups", text="Input Protect Group")
-                row = box.row()
-                row.enabled = 1 <= props.rebuild_level < len(counts)
-                operator = row.operator("lodgen.rebuild", text=f"Rebuild LOD{props.rebuild_level}…", icon="FILE_REFRESH")
-                operator.level = props.rebuild_level
-                operator.ratio = props.rebuild_ratio
-                box.label(text="Input: previous LOD; confirmation required")
+                box.label(text="New set defaults")
+                box.prop(props, "iterations")
+                box.prop(props, "decimation_scale")
+            row = layout.row(align=True)
+            row.label(text="Levels · select to preview")
+            row.operator("lodgen.refresh_levels", text="", icon="FILE_REFRESH")
+            layout.template_list(
+                "LODGEN_UL_LevelList", "", entry, "levels", entry, "level_index",
+                rows=min(6, max(3, len(entry.levels))),
+            )
+            if len(entry.levels) != _level_count(entry) + 1:
+                layout.label(text="Level metadata changed; refresh the list", icon="ERROR")
+            if _level_count(entry) > 1:
+                layout.prop(entry, "from_lod0")
+            selected = _active_level(entry)
+            box = layout.box()
+            if selected and selected.level > 0:
+                level = selected.level
+                box.label(text=f"LOD{level} · next operation")
+                box.prop(selected, "remaining_percent")
+                basis = "LOD0" if entry.from_lod0 else f"LOD{level - 1}"
+                box.label(text=f"Budget basis: {basis}")
+                box.label(text=f"Geometry input: current LOD{level - 1}")
+                previous = _level_object(entry, level - 1)
+                baseline = _level_object(entry, 0) if entry.from_lod0 else previous
+                if previous and baseline:
+                    try:
+                        requested = _level_budget(entry, selected).requested(
+                            generation.triangle_count(previous.data), generation.triangle_count(baseline.data),
+                        )
+                        box.label(text=f"Target: {requested:,} tri (before guards)")
+                        if previous.modifiers or baseline.modifiers:
+                            box.label(text="Modifier-evaluated counts shown on confirmation")
+                        elif requested > generation.triangle_count(previous.data):
+                            box.label(text="Above input: cannot restore removed detail", icon="ERROR")
+                    except generation.GenerationError as error:
+                        box.label(text=str(error), icon="ERROR")
+                if root:
+                    row = box.row()
+                    row.enabled = bool(previous and _level_object(entry, level) and selected.remaining_percent > 0)
+                    operator = row.operator("lodgen.rebuild", text=f"Rebuild Selected LOD{level}…", icon="FILE_REFRESH")
+                    operator.use_selected = True
+                    box.label(text="Only this level · confirmation required")
+                else:
+                    box.label(text="Planned · applied when creating the set")
+                box.label(text="Protection may keep extra triangles")
+            elif selected and selected.level == 0:
+                box.label(text="LOD0 · 100% snapshot", icon="LOCKED")
+                box.label(text="No reduction or rebuild on this level")
+                box.label(text="Editing Source does not refresh LOD0")
+            else:
+                box.label(text="Source · original object", icon="LOCKED")
+                box.label(text="Creation and rebuild never replace it")
+            if selected and selected.level != 0:
+                box = layout.box()
+                box.label(text="Reduction recipe · shared by this source")
+                box.prop(entry, "profile")
+                box.prop(entry, "surface_transfer")
+                if entry.profile == "HARD_SURFACE":
+                    box.prop(entry, "planar_angle")
+                if entry.profile != "GENERAL":
+                    box.prop(entry, "bounds_error_percent")
+                previous = _level_object(entry, selected.level - 1) if selected.level > 0 else None
+                box.prop_search(entry, "protected_group", previous or source, "vertex_groups")
+                box.label(text="Protection group: 1 = fixed, 0 = free")
+                box.label(text="Settings alone never rebuild a mesh")
+            if entry.ui_message:
+                box = layout.box()
+                for line in textwrap.wrap(entry.ui_message, width=44):
+                    box.label(text=line, icon="INFO")
+        layout.operator("lodgen.generate_lods", icon="MOD_DECIM")
+        layout.label(text="Create only — existing sets are kept", icon="LOCKED")
 
 
 classes = (
+    LODGenLevel,
     LODGenObject,
     LODGenProperties,
     LODGEN_UL_ObjectList,
+    LODGEN_UL_LevelList,
+    LODGEN_OT_RefreshLevels,
     LODGEN_OT_AddSelected,
     LODGEN_OT_RemoveSelected,
     LODGEN_OT_GenerateLODs,
@@ -353,6 +686,15 @@ classes = (
     LODGEN_OT_Rebuild,
     LODGEN_PT_MainPanel,
 )
+
+
+@persistent
+def _load_levels(_):
+    with _quiet_updates():
+        for scene in bpy.data.scenes:
+            if not scene.library and not scene.override_library:
+                for entry in scene.lodgen_props.objects:
+                    _sync_levels(entry)
 
 
 def register():
@@ -363,10 +705,13 @@ def register():
     for cls in classes:
         bpy.utils.register_class(cls)
     bpy.types.Scene.lodgen_props = PointerProperty(type=LODGenProperties)
-    bpy.types.Scene.lodgen_list_index = IntProperty(default=0, min=0)
+    bpy.types.Scene.lodgen_list_index = IntProperty(default=0, min=0, update=_source_index_changed)
+    bpy.app.handlers.load_post.append(_load_levels)
+    _load_levels(None)
 
 
 def unregister():
+    bpy.app.handlers.load_post.remove(_load_levels)
     del bpy.types.Scene.lodgen_list_index
     del bpy.types.Scene.lodgen_props
     for cls in reversed(classes):

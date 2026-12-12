@@ -232,10 +232,15 @@ class _Guard:
                 mesh.attributes.remove(attribute)
 
 
-def reduce(context, template, input_mesh, collection, staging, ratio, settings, evaluate, surface=None):
+def reduce(
+    context, template, input_mesh, collection, staging, ratio, settings, evaluate, surface=None,
+    *, requested_triangles=None,
+):
     """Reduce a private mesh; relax the budget rather than silently break guards."""
     input_count = _triangles(input_mesh)
-    requested = max(1, int(input_count * ratio))
+    requested = max(1, int(input_count * ratio)) if requested_triangles is None else requested_triangles
+    if isinstance(requested, bool) or not isinstance(requested, int) or requested < 1:
+        raise ReductionError("The triangle target must be a positive integer")
     own_surface = surface is None
     try:
         if surface is None and settings.surface_transfer:
@@ -244,6 +249,21 @@ def reduce(context, template, input_mesh, collection, staging, ratio, settings, 
         raise ReductionError(str(error)) from error
     locked = surface.locked_vertices(input_mesh) if surface else []
     guard = _Guard(input_mesh, template, settings, locked_vertices=locked)
+    if requested > input_count:
+        # A larger budget cannot restore details removed by an earlier LOD.
+        # Keep the actual input, including its corner data and hand edits.
+        accepted = input_mesh.copy()
+        accepted.use_fake_user = False
+        staging.meshes.append(accepted)
+        if surface and not own_surface:
+            surface.stamp(accepted)
+        return accepted, Report(
+            settings.profile, input_count, requested, input_count, guard.user_anchor_count,
+            len(guard.parts) if guard.guard_parts else 0, 0, False, True,
+            "target exceeds the previous LOD; kept full input without upsampling",
+            tuple(channel.name for channel in surface.channels) if surface else (),
+            len(locked), False, surface.unhandled if surface else (),
+        )
     working_mesh = input_mesh.copy()
     staging.meshes.append(working_mesh)
     working_mesh.use_fake_user = False
@@ -321,6 +341,8 @@ def reduce(context, template, input_mesh, collection, staging, ratio, settings, 
         planar_applied = False
         transferred = False
         reason = "kept full input: " + reason
+        if surface and not own_surface:
+            surface.stamp(accepted)
     guard.strip(accepted)
     if surface and own_surface:
         surface.strip(accepted)

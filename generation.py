@@ -7,6 +7,7 @@ from array import array
 import bpy
 from . import simplify
 from . import appearance
+from . import budgets
 
 
 SCHEMA_KEY = "_lodgen_schema"
@@ -19,6 +20,7 @@ MESH_SET_KEY = "_lodgen_mesh_set"
 MESH_LEVEL_KEY = "_lodgen_mesh_level"
 RECIPE_KEY = "_lodgen_recipe"
 REDUCTION_KEY = "_lodgen_reduction"
+BUDGET_KEY = "_lodgen_budget"
 SCHEMA = "blenderlodgen.static.v1"
 MAX_LEVELS = 8
 UNSUPPORTED_MODIFIERS = {
@@ -48,6 +50,19 @@ def source_sets(scene, source):
 def triangle_count(mesh):
     mesh.calc_loop_triangles()
     return len(mesh.loop_triangles)
+
+
+def level_object(root, level):
+    matches = [
+        obj for obj in root.all_objects
+        if obj.get(SET_KEY) == root.get(SET_KEY)
+        and isinstance(obj.get(LEVEL_KEY), int)
+        and not isinstance(obj.get(LEVEL_KEY), bool)
+        and obj.get(LEVEL_KEY) == level
+    ]
+    if len(matches) != 1:
+        raise GenerationError(f"LOD{level} is missing or ambiguous; no data was changed")
+    return matches[0]
 
 
 def _animated(data):
@@ -201,16 +216,22 @@ def _validate_settings(settings, obj):
         raise GenerationError(str(error)) from error
 
 
-def _reduce_mesh(context, template, input_mesh, collection, staging, ratio, settings, surface=None):
+def _reduce_mesh(
+    context, template, input_mesh, collection, staging, ratio, settings, surface=None,
+    *, requested_triangles=None,
+):
     try:
         return simplify.reduce(
-            context, template, input_mesh, collection, staging, ratio, settings, _evaluated_mesh, surface
+            context, template, input_mesh, collection, staging, ratio, settings, _evaluated_mesh, surface,
+            requested_triangles=requested_triangles,
         )
     except simplify.ReductionError as error:
         raise GenerationError(str(error)) from error
 
 
-def generate(context, sources, ratio=0.5, count=3, *, settings_by_source=None):
+def generate(
+    context, sources, ratio=0.5, count=3, *, settings_by_source=None, budgets_by_source=None,
+):
     """All-or-nothing creation; sources, context and previous results stay intact."""
     sources = _preflight(context, list(sources), ratio, count)
     recipes = {
@@ -218,6 +239,24 @@ def generate(context, sources, ratio=0.5, count=3, *, settings_by_source=None):
             (settings_by_source or {}).get(source, simplify.Settings()), source
         ) for source in sources
     }
+    schedules = {}
+    for source in sources:
+        try:
+            schedule = tuple(
+                (budgets_by_source or {}).get(source, [budgets.Budget(ratio)] * (count - 1))
+            )
+        except TypeError as error:
+            raise GenerationError("Provide a sequence of derived-level budgets") from error
+        if len(schedule) != count - 1:
+            raise GenerationError(f"{source.name}: provide one budget for each derived level")
+        try:
+            for budget in schedule:
+                if not isinstance(budget, budgets.Budget):
+                    raise ValueError("Every level budget must be a Budget")
+                budget.validate()
+        except ValueError as error:
+            raise GenerationError(str(error)) from error
+        schedules[source] = schedule
     context.view_layer.update()
     results = []
     with _Staging() as staging:
@@ -237,13 +276,18 @@ def generate(context, sources, ratio=0.5, count=3, *, settings_by_source=None):
                 if level == 0:
                     mesh = _evaluated_mesh(context, source, staging)
                 else:
+                    budget = schedules[source][level - 1]
+                    input_count = counts[-1]
+                    requested = budget.requested(input_count, counts[0])
                     if level == 1 and recipes[source].surface_transfer:
                         try:
                             surface = appearance.Reference(previous_mesh, source)
                         except appearance.TransferError as error:
                             raise GenerationError(str(error)) from error
                     mesh, report = _reduce_mesh(
-                        context, source, previous_mesh, root, staging, ratio, recipes[source], surface
+                        context, source, previous_mesh, root, staging,
+                        min(1.0, requested / input_count), recipes[source], surface,
+                        requested_triangles=requested,
                     )
                 triangles = triangle_count(mesh)
                 if triangles == 0:
@@ -257,6 +301,7 @@ def generate(context, sources, ratio=0.5, count=3, *, settings_by_source=None):
                 obj[RECIPE_KEY] = recipes[source].encoded()
                 if report:
                     obj[REDUCTION_KEY] = report.encoded()
+                    obj[BUDGET_KEY] = budget.encoded()
                 mesh[MESH_SET_KEY] = set_id
                 mesh[MESH_LEVEL_KEY] = level
                 context.view_layer.update()

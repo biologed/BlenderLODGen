@@ -5,6 +5,7 @@ import bpy
 import numpy as np
 
 from lod_gen import appearance as a
+from lod_gen import budgets as b
 from lod_gen import generation as g
 from lod_gen import rebuild as r
 from lod_gen import simplify as s
@@ -90,6 +91,18 @@ class AppearanceTests(SceneTestCase):
             self.assertTrue(json.loads(obj[g.REDUCTION_KEY])["appearance_transferred"])
         self.assertLess(g.triangle_count(levels[-1].data), g.triangle_count(source.data))
         self.assertTrue(all(mesh.users for mesh in bpy.data.meshes))
+
+    def test_absolute_input_shortfall_carries_chart_provenance_to_later_levels(self):
+        source = self.grid()
+        _, _, levels = g.generate(
+            bpy.context, [source], count=4,
+            budgets_by_source={source: [b.Budget(0.25, True), b.Budget(0.75, True), b.Budget(0.125, True)]},
+        )[0]
+        self.assertIn("without upsampling", json.loads(levels[2][g.REDUCTION_KEY])["reason"])
+        self.assertEqual(mesh_record(levels[1].data), mesh_record(levels[2].data))
+        for obj in levels[1:]:
+            self.assert_affine_uv(obj)
+            self.assert_clean(obj)
 
     def test_coplanar_paint_border_is_fixed_without_groups_leaking(self):
         source = self.grid(color=True)

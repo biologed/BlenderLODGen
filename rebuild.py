@@ -11,6 +11,7 @@ import bpy
 from . import generation as g
 from . import simplify
 from . import appearance
+from . import budgets
 
 
 @dataclass(frozen=True)
@@ -23,6 +24,10 @@ class RebuildPlan:
     current_triangles: int
     input_triangles: int
     recipe: str
+    from_lod0: bool
+    basis_triangles: int
+    requested_triangles: int
+    effective_ratio: float
 
 
 @dataclass(frozen=True)
@@ -182,19 +187,7 @@ def _preflight(context, source, level, ratio):
     if containing_scenes != [context.scene]:
         raise g.GenerationError("The LOD set must belong only to the active scene")
 
-    def find(index):
-        matches = [
-            obj for obj in root.all_objects
-            if obj.get(g.SET_KEY) == set_id
-            and isinstance(obj.get(g.LEVEL_KEY), int)
-            and not isinstance(obj.get(g.LEVEL_KEY), bool)
-            and obj.get(g.LEVEL_KEY) == index
-        ]
-        if len(matches) != 1:
-            raise g.GenerationError(f"LOD{index} is missing or ambiguous; no data was changed")
-        return matches[0]
-
-    previous, target = find(level - 1), find(level)
+    previous, target = g.level_object(root, level - 1), g.level_object(root, level)
     g._validate_static_mesh(previous)
     g._validate_static_mesh(target, require_faces=False)
     if (
@@ -235,7 +228,7 @@ def _snapshot(context, previous, staging):
     return collection, snapshot
 
 
-def _state(context, source, root, previous, target):
+def _state(context, source, root, previous, target, baseline=None):
     return {
         "scene": context.scene.as_pointer(),
         "layer": context.view_layer.as_pointer(),
@@ -244,20 +237,36 @@ def _state(context, source, root, previous, target):
         "root": [root.as_pointer(), {key: root[key] for key in root.keys()}],
         "previous": _object_state(previous),
         "target": _object_state(target),
+        "baseline": _object_state(baseline) if baseline is not None and baseline != previous else None,
     }
 
 
-def prepare(context, source, level, ratio=0.5, *, settings=None):
+def prepare(context, source, level, ratio=0.5, *, settings=None, from_lod0=False):
     """Return labels and a content token, without keeping any new datablocks."""
     root, previous, target = _preflight(context, source, level, ratio)
+    try:
+        budget = budgets.Budget(ratio, from_lod0).validate()
+    except ValueError as error:
+        raise g.GenerationError(str(error)) from error
+    baseline = g.level_object(root, 0) if from_lod0 else None
+    if baseline is not None:
+        g._validate_static_mesh(baseline)
+        if baseline.data.library or baseline.data.override_library:
+            raise g.GenerationError("Linked/override LOD0 cannot provide the triangle budget")
     settings = g._validate_settings(settings or simplify.Settings(), previous)
     ratio = float(ratio)
-    before = _json(_state(context, source, root, previous, target))
+    before = _json(_state(context, source, root, previous, target, baseline))
     with g._Staging() as staging:
         _, mesh = _snapshot(context, previous, staging)
         input_triangles = g.triangle_count(mesh)
         if input_triangles == 0:
             raise g.GenerationError("The evaluated previous level is empty")
+        basis_triangles = input_triangles
+        if baseline is not None and baseline != previous:
+            _, baseline_mesh = _snapshot(context, baseline, staging)
+            basis_triangles = g.triangle_count(baseline_mesh)
+            if basis_triangles == 0:
+                raise g.GenerationError("The evaluated LOD0 budget baseline is empty")
         if len(mesh.materials) != len(target.material_slots):
             raise g.GenerationError("Evaluated material layout differs from the target bindings")
         # Native Subsurf face-varying UV evaluation can differ by a few ULPs
@@ -279,20 +288,28 @@ def prepare(context, source, level, ratio=0.5, *, settings=None):
         except simplify.ReductionError as error:
             raise g.GenerationError(str(error)) from error
     _preflight(context, source, level, ratio)
-    if before != _json(_state(context, source, root, previous, target)):
+    if before != _json(_state(context, source, root, previous, target, baseline)):
         raise g.GenerationError("Scene data changed while preparing the rebuild; try again")
     token = hashlib.sha256(
-        before + _json([level, ratio, input_triangles, input_digest, settings.encoded(), appearance_schema])
+        before + _json([
+            level, budget.encoded(), basis_triangles, input_triangles, input_digest,
+            settings.encoded(), appearance_schema,
+        ])
     ).hexdigest()
     return RebuildPlan(
         token, source.name, target.name, level, ratio,
         g.triangle_count(target.data), input_triangles, settings.encoded(),
+        from_lod0, basis_triangles, budget.requested(input_triangles, basis_triangles),
+        min(1.0, budget.requested(input_triangles, basis_triangles) / input_triangles),
     )
 
 
-def _build_candidate(context, previous, ratio, staging, settings):
+def _build_candidate(context, previous, ratio, staging, settings, requested_triangles=None):
     collection, mesh = _snapshot(context, previous, staging)
-    candidate, report = g._reduce_mesh(context, previous, mesh, collection, staging, ratio, settings)
+    candidate, report = g._reduce_mesh(
+        context, previous, mesh, collection, staging, ratio, settings,
+        requested_triangles=requested_triangles,
+    )
     staging.discard_mesh(mesh)
     staging.discard_collection(collection)
     return candidate, report
@@ -302,13 +319,14 @@ def _install_mesh(target, mesh):
     target.data = mesh
 
 
-def _record_rebuild(root, target, level, ratio, triangles, settings, report):
+def _record_rebuild(root, target, level, ratio, triangles, settings, report, budget):
     counts = list(root[g.TRIANGLES_KEY])
     counts[level] = triangles
     root[g.TRIANGLES_KEY] = counts
     target["_lodgen_rebuild_ratio"] = ratio
     target[g.RECIPE_KEY] = settings.encoded()
     target[g.REDUCTION_KEY] = report.encoded()
+    target[g.BUDGET_KEY] = budget.encoded()
 
 
 def _owned_disposable(mesh, set_id, level):
@@ -325,11 +343,13 @@ def _remove_owned_mesh(mesh):
     bpy.data.meshes.remove(mesh)
 
 
-def rebuild(context, source, level, ratio=0.5, *, confirmed=False, token="", settings=None):
+def rebuild(
+    context, source, level, ratio=0.5, *, confirmed=False, token="", settings=None, from_lod0=False,
+):
     """Replace only the selected mesh after explicit, non-stale confirmation."""
     if not confirmed or not token:
         raise g.GenerationError("Explicit confirmation and a fresh rebuild token are required")
-    plan = prepare(context, source, level, ratio, settings=settings)
+    plan = prepare(context, source, level, ratio, settings=settings, from_lod0=from_lod0)
     if token != plan.token:
         raise g.GenerationError("Rebuild confirmation is stale; reopen the confirmation dialog")
     ratio = plan.ratio
@@ -340,24 +360,30 @@ def rebuild(context, source, level, ratio=0.5, *, confirmed=False, token="", set
     old_counts = list(root[g.TRIANGLES_KEY])
     metadata = {
         key: (key in target, target.get(key))
-        for key in ("_lodgen_rebuild_ratio", g.RECIPE_KEY, g.REDUCTION_KEY)
+        for key in ("_lodgen_rebuild_ratio", g.RECIPE_KEY, g.REDUCTION_KEY, g.BUDGET_KEY)
     }
     with g._Staging() as staging:
-        mesh, report = _build_candidate(context, previous, ratio, staging, settings)
+        mesh, report = _build_candidate(
+            context, previous, plan.effective_ratio, staging, settings, plan.requested_triangles,
+        )
         triangles = g.triangle_count(mesh)
         if triangles == 0 or triangles > plan.input_triangles:
             raise g.GenerationError("The rebuilt level is empty or unexpectedly larger than its input")
         if len(mesh.materials) != len(target.material_slots):
             raise g.GenerationError("Rebuilding changed the material layout; the target was not replaced")
         # A handler/script may have edited the input or target during evaluation.
-        if prepare(context, source, level, ratio, settings=settings).token != token:
+        if prepare(
+            context, source, level, ratio, settings=settings, from_lod0=from_lod0,
+        ).token != token:
             raise g.GenerationError("Scene data changed during rebuilding; the target was not replaced")
         mesh[g.MESH_SET_KEY] = root[g.SET_KEY]
         mesh[g.MESH_LEVEL_KEY] = level
         bindings = _bindings(target)
         try:
             _install_mesh(target, mesh)
-            _record_rebuild(root, target, level, ratio, triangles, settings, report)
+            _record_rebuild(
+                root, target, level, ratio, triangles, settings, report, budgets.Budget(ratio, from_lod0),
+            )
             if _bindings(target) != bindings:
                 raise g.GenerationError("Mesh replacement changed object bindings")
         except Exception:

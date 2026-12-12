@@ -11,7 +11,7 @@ the minimum version in the manifest is not a claim that every newer version is s
 Create independent editable LOD snapshots using Blender's built-in Decimate modifier.
 
 > [!WARNING]
-> Version 0.3.1 targets **static meshes**, not automatic retopology or export.
+> Version 0.4.0 targets **static meshes**, not automatic retopology or export.
 > Creation never overwrites existing sets. A separate rebuild action can replace one derived mesh
 > only after confirmation; Source, LOD0 and other levels are protected.
 > Profiles do not infer wood/metal roles from names and do not guarantee the full silhouette or holes.
@@ -29,14 +29,15 @@ Select source meshes in Object Mode, add them to the list, then create a new LOD
 ## Features
 
 - Batch creation, with preflight of the entire list before allocating output.
-- Constant ratio to the previous level: `0.5` targets `100% → 50% → 25% → 12.5%`, not `100% → 50% → 12.5%`.
+- Individual triangle budgets per level, relative to the previous LOD or to LOD0.
+  Defaults remain `100% → 50% → 25% → 12.5%`.
 - Three levels by default, including LOD0; one to eight levels are supported.
 - Separate editable meshes, preserving object transforms, parenting, material overrides and data layers.
 - LOD0 uses the viewport-evaluated mesh at the current frame, not render-only modifier settings.
   Source modifiers and source geometry are not applied or edited.
 - Ownership uses metadata and a source datablock reference, never collection names or stripped `.001` suffixes.
 - All newly created data is rolled back if any source fails; temporary meshes are removed on success.
-- Explicit Source/LOD viewport preview in **N → Create → LODGen**.
+- Scrollable Source/LOD list in **N → Create → LODGen**: selecting a row previews/selects its object.
 - Confirmed rebuild of one derived level from the previous LOD, with stale-confirmation checks and rollback.
 - Per-source General / Hard Surface / Thin Parts recipes and explicit binary-weight protection groups.
 - Chart-guided UV/corner-field transfer and automatic protection of flat painted boundaries.
@@ -63,9 +64,46 @@ The fork refuses registration if LODGen's Scene properties are already present.
 
 1. In **Object Mode**, select visible static source meshes.
 2. Click **Add Selected Meshes** in **3D View → Sidebar → Create → LODGen**.
-3. Set **Ratio to Previous** and **Levels (Including LOD0)**; defaults are `0.5` and `3`.
-4. Click **Create New LOD Sets**.
-5. Select an entry in the list and use **Source** or **LOD0/LOD1/…** under **Preview**.
+3. Set **Levels (Including LOD0)** and **Default New-Level Ratio**; defaults are `3` and `0.5`.
+4. Select each planned LOD in the level list and edit **Remaining (%)** as needed.
+5. Click **Create New LOD Sets**.
+6. Select a source entry, then a **Source / LOD0 / LOD1 / …** row to preview/select it in the viewport.
+
+### Level list and triangle budgets
+
+The level list replaces the grid of preview buttons and the separate target-LOD number.
+The selected derived row exposes its own **Remaining (%)** and **Rebuild Selected LOD…** action.
+Source and LOD0 are protected and have no rebuild button. Planned rows have no viewport object yet.
+Selection only changes preview/selection in Object Mode, never geometry or render flags.
+Excluded/locked targets and Edit Mode are reported without forcibly enabling collections or switching modes.
+
+**Remaining (%)** means the target fraction of triangles, not vertex-group protection weights:
+
+| Budget mode | LOD1 | LOD2 | LOD3 | Nominal fractions of LOD0 |
+|---|---:|---:|---:|---|
+| Previous level (unchecked) | 50% | 50% | 50% | 50% / 25% / 12.5% |
+| **Budgets Relative to LOD0** (checked) | 50% | 25% | 12.5% | 50% / 25% / 12.5% |
+
+Switching the checkbox converts the **nominal cumulative schedule**, not meshes.
+Custom percentages are retained when changing the default new-level ratio; existing sets are not reseeded.
+Protection, manual edits and modifier evaluation can change actual input counts, so the two modes
+need not produce identical targets on a guarded/edited chain. The absolute mode uses the actual LOD0 snapshot,
+not the current Source or old creation statistics. It **does not** change the geometry input:
+LOD2 still reduces the current LOD1, preserving that level's hand edits.
+
+If an absolute target exceeds the available previous LOD, the add-on keeps a separate full copy of that input
+and reports the shortfall; it never upsamples or silently reconstructs from LOD0.
+Increasing absolute schedules cannot be converted to relative ratios above 100%; lower the later target first.
+Protection can exceed a lower budget; planar simplification can undershoot it. Percentages are not exact quotas.
+
+List counts come from the **current editable mesh**, including hand edits, not stored creation counts.
+Objects with modifiers are marked; the confirmation dialog shows evaluated input/baseline counts.
+**Refresh Level List** reads externally added/removed owned levels without replacing meshes or existing settings.
+Legacy sets import their saved rebuild ratio/reduction request where available, otherwise the new-level default.
+No old set is automatically rebuilt or adopted by name.
+
+The reduction recipe below the selected row is **shared by that source entry**, while percentages are per level.
+Changing any setting only affects the next creation or confirmed single-level rebuild.
 
 ### Profiles and protected vertices
 
@@ -137,25 +175,27 @@ Snapshots are grouped under `LODGen — <source name>` and initially hidden in e
 They are disabled for rendering: the original keeps its previous render visibility.
 Preview shows/selects a level only in the active view layer; it never changes render flags.
 In Local View, the shown target is included in that viewport's isolation.
-Triangle labels are counts recorded at creation/rebuild, not live statistics after hand editing.
+Triangle labels reflect the editable meshes; modifier-evaluated counts are shown at confirmation.
 Use **Source** to return to the original before editing it.
 
 ### Rebuild one derived level
 
 1. Select the source entry in the list. The original source may remain hidden while previewing a LOD.
-2. Set the entry's recipe, then choose **Target LOD** (`1` or higher) and **Rebuild Ratio**.
-3. Click **Rebuild LOD…**, review the input and target triangle counts, check
+2. Select an existing **LOD1 or higher** in the level list; set its **Remaining (%)**, budget basis and source recipe.
+3. Click **Rebuild Selected LOD…**, review the input, budget basis and requested/current triangle counts, check
    **Discard mesh edits on this LOD**, and confirm.
 
 `LOD2` is rebuilt from the **current LOD1**, including its hand edits and supported viewport modifiers.
 It is **not** rebuilt from Source, and does not trigger a cascade into LOD3 or later levels.
 LOD0 is not refreshed automatically after editing Source.
 The target Object, parent, transforms, collection links, material bindings, selection and visibility stay intact;
-only its mesh is replaced, together with the recorded triangle count/rebuild ratio.
+only its mesh is replaced, together with its recorded count, budget and reduction report.
 The selected mesh's geometry, UVs, colors, weights and custom normals are replaced by the reduced input.
 
-The confirmation token covers the recipe, actual input geometry and target data. Changing any of them while the
-dialog is open invalidates the request. Evaluation or installation errors restore the old target mesh and metadata.
+The confirmation token covers the recipe, budget/basis, actual input geometry and target data, and LOD0 when
+used as the absolute baseline. Changing any of them while the dialog is open invalidates the request.
+Changing the active row, source entry or its budget also refuses a pending list-driven confirmation.
+Evaluation or installation errors restore the old target mesh and metadata.
 The operator has native Undo support; it does not offer a last-operation adjustment panel that could bypass confirmation.
 
 For this safety stage:
@@ -195,17 +235,18 @@ Create a `dist/` directory if it does not exist, then use Blender's own extensio
 ```shell
 blender --background --factory-startup --command extension validate .
 blender --background --factory-startup --command extension build --source-dir . --output-dir dist
-blender --background --factory-startup --command extension validate dist/lod_gen-0.3.1.zip
-blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/check_package.py -- dist/lod_gen-0.3.1.zip --register --tests
+blender --background --factory-startup --command extension validate dist/lod_gen-0.4.0.zip
+blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/check_package.py -- dist/lod_gen-0.4.0.zip --register --tests
 ```
 
-Replace `0.3.1` with the version in `blender_manifest.toml` when it changes.
+Replace `0.4.0` with the version in `blender_manifest.toml` when it changes.
 NumPy is provided by the supported Blender distribution; the extension does not download dependencies.
 The `[build].paths` list controls the package contents; add new runtime modules/assets there.
 The installer excludes repository metadata, CI scripts and build output.
 The check imports the built ZIP from a temporary directory and registers/unregisters twice.
 With `--tests`, it also runs synthetic scenes from `tests/`, covering budgets, data preservation,
-ownership, rollback, context guards, preview and single-level rebuild behavior, including native Undo/Redo snapshots.
+ownership, rollback, context guards, list selection, individual/absolute budgets and single-level rebuild behavior,
+including native Undo/Redo snapshots.
 It never opens or saves a user `.blend` or preferences.
 
 ### GitHub Actions and releases
@@ -223,8 +264,8 @@ For a new release, update the version in `blender_manifest.toml` (and the legacy
 in `__init__.py` while it remains), then commit and push those changes before tagging. For example:
 
 ```shell
-git tag v0.3.2
-git push origin v0.3.2
+git tag v0.4.1
+git push origin v0.4.1
 ```
 
 If GitHub has disabled workflows in the fork, enable them in its **Actions** tab first.
