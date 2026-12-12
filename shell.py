@@ -3,6 +3,7 @@
 import itertools
 import math
 import uuid
+from collections import Counter
 
 import bmesh
 import numpy as np
@@ -117,10 +118,11 @@ def _visibility(surface):
 
 
 def _coverage(before, after):
-    """Independent axis, edge and corner views. Count misses, back faces and deep recesses."""
+    """Return accepted loss or a patch-repair hint for diffuse coverage loss."""
     axes = np.array([v for v in itertools.product((-1, 0, 1), repeat=3) if any(v)], dtype=float)
     axes /= np.linalg.norm(axes, axis=1)[:, None]
-    covered = lost = 0
+    covered = 0
+    missed = Counter()
     # Supersample so the score is less sensitive to subpixel cracks lining
     # up with the grid. A contiguous 3x3 loss spans more than one far pixel.
     size = 2 * _PIXELS
@@ -128,7 +130,7 @@ def _coverage(before, after):
         misses = np.zeros(len(origins), dtype=bool)
         hits = 0
         for i, origin in enumerate(origins):
-            _, normal, _, distance = before.tree.ray_cast(origin, ray)
+            _, normal, triangle, distance = before.tree.ray_cast(origin, ray)
             if normal is None:
                 continue
             hits += 1
@@ -139,14 +141,20 @@ def _coverage(before, after):
                 other is None or (normal.dot(ray) < 0 <= other.dot(ray))
                 or depth - distance > 2 / _PIXELS
             )
+            if misses[i]:
+                missed[before.faces[triangle]] += 1
         grid = misses.reshape((size, size))
         rows = grid[:, :-2] & grid[:, 1:-1] & grid[:, 2:]
-        count = int(misses.sum())
-        if count > hits / _PIXELS or np.any(rows[:-2] & rows[1:-1] & rows[2:]):
-            return None
+        if misses.sum() > hits / _PIXELS or np.any(rows[:-2] & rows[1:-1] & rows[2:]):
+            return None, None
         covered += hits
-        lost += count
-    return lost / covered if covered and lost <= covered / (2 * _PIXELS) else None
+    if not covered:
+        return None, None
+    lost = missed.total()
+    excess = lost - covered // (2 * _PIXELS)
+    if excess > 0:
+        return None, (missed, excess)
+    return lost / covered, None
 
 
 def _weld(bm, points, guard, savings):
@@ -255,6 +263,10 @@ def _removals(bm, guard, patches, savings, limit, skip=()):
             removed.difference_update(patch)
         else:
             savings -= cost
+    return _connected_cuts(bm, labels, removed)
+
+
+def _connected_cuts(bm, labels, removed):
     # Restore a part locally if the cut left separate islands or a pinched boundary.
     failed = set()
     for v in bm.verts:
@@ -267,6 +279,25 @@ def _removals(bm, guard, patches, savings, limit, skip=()):
             failed.add(label)
         parts.add(label)
     return sorted(f.index for f in removed if f.verts[0][labels] not in failed), failed
+
+
+def _repair(bm, guard, patches, cut, parents, feedback):
+    """Buy back the most missed samples per triangle, then recheck connectivity."""
+    missed, excess = feedback
+    bm.faces.ensure_lookup_table()
+    removed = {bm.faces[i] for i in cut}
+    ranked = []
+    for _, patch, cost in patches:
+        if patch[0] in removed:
+            hits = sum(missed[parents[f.index]] for f in patch)
+            if hits:
+                ranked.append((hits / cost, hits, patch))
+    for _, hits, patch in sorted(ranked, key=lambda item: -item[0]):
+        removed.difference_update(patch)
+        excess -= hits
+        if excess <= 0:
+            return _connected_cuts(bm, bm.verts.layers.int[guard.component_tag], removed)[0]
+    return []
 
 
 def _cuts(bm, guard, patches, surface, savings):
@@ -293,6 +324,24 @@ def _candidate(bm, mesh, staging):
     bm.to_mesh(candidate)
     candidate.update()
     return candidate
+
+
+def _cut_mesh(bm, mesh, staging, removed):
+    trial = bm.copy()
+    try:
+        trial.faces.ensure_lookup_table()
+        faces = [trial.faces[i] for i in removed]
+        affected = {v for f in faces for v in f.verts}
+        bmesh.ops.delete(trial, geom=faces, context="FACES")
+        # Loose edges left by earlier decimation can keep culled vertices
+        # alive. Do not sweep unrelated authoring wires.
+        orphaned = [v for v in affected if v.is_valid and not v.link_faces]
+        if orphaned:
+            bmesh.ops.delete(trial, geom=orphaned, context="VERTS")
+        trial.normal_update()
+        return _candidate(trial, mesh, staging)
+    finally:
+        trial.free()
 
 
 def _valid(mesh, candidate, guard, *, bounds):
@@ -350,35 +399,31 @@ def trim(mesh, template, guard, surface, staging, requested):
             bm.from_mesh(welded)
         else:
             bm.faces.layers.int.remove(origin)
+            parents = range(len(bm.faces))
         savings = len(base.faces) - requested
         patches = _patches(bm, base, guard) if savings > 0 else []
         for removed in _cuts(bm, guard, patches, base, savings):
-            trial = bm.copy()
-            try:
-                trial.faces.ensure_lookup_table()
-                faces = [trial.faces[i] for i in removed]
-                affected = {v for f in faces for v in f.verts}
-                bmesh.ops.delete(trial, geom=faces, context="FACES")
-                # Loose edges left by earlier decimation can keep culled
-                # vertices alive. Do not sweep unrelated authoring wires.
-                orphaned = [v for v in affected if v.is_valid and not v.link_faces]
-                if orphaned:
-                    bmesh.ops.delete(trial, geom=orphaned, context="VERTS")
-                trial.normal_update()
-                candidate = _candidate(trial, welded or mesh, staging)
-            finally:
-                trial.free()
-            # An exterior shell may intentionally lose its hidden thickness.
-            # Recheck identities and fixed positions, then use projected depth
-            # and coverage instead of the solid-volume PCA test for this cut.
-            if _valid(mesh, candidate, guard, bounds=False):
-                after = _Surface(candidate, frame)
-                loss = _coverage(before, after) if after.tree else None
-                if loss is not None:
-                    return candidate, loss, transferred
-            staging.discard_mesh(candidate)
+            # One local repair before the conservative fallback. It must
+            # independently pass the same checks, including all 26 views.
+            for attempt in range(2):
+                candidate = _cut_mesh(bm, welded or mesh, staging, removed)
+                feedback = None
+                # A shell can intentionally lose hidden thickness. Check
+                # identities and pins, then exterior depth instead of PCA.
+                if _valid(mesh, candidate, guard, bounds=False):
+                    after = _Surface(candidate, frame)
+                    if after.tree:
+                        loss, feedback = _coverage(before, after)
+                        if loss is not None:
+                            return candidate, loss, transferred
+                staging.discard_mesh(candidate)
+                if attempt or not feedback:
+                    break
+                removed = _repair(bm, guard, patches, removed, parents, feedback)
+                if not removed:
+                    break
         if welded is not None:
-            loss = _coverage(before, base)
+            loss, _ = _coverage(before, base)
             if loss is not None:
                 result, welded = welded, None
                 return result, loss, transferred

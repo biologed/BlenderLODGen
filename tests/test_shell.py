@@ -3,6 +3,7 @@ from unittest import mock
 
 import bpy
 import numpy as np
+from mathutils import Vector
 
 from lod_gen import budgets, generation as g, main as ui, rebuild, shell, simplify as s
 from test_generation import SceneTestCase, inventory, source_record
@@ -204,6 +205,44 @@ class ShellTests(SceneTestCase):
         report = json.loads(levels[1][g.REDUCTION_KEY])
         self.assertTrue(report["shell_skipped"])
         self.assertGreater(report["attempts"], 0)
+        self.assertTrue(all(m.users for m in bpy.data.meshes))
+
+    def test_scattered_loss_restores_only_the_exposed_patch(self):
+        source = self.housing()
+        source.scale = (1, 1, 1)
+        source.rotation_euler = (0, 0, 0)
+        # Leave one free corner per box. Collapse cannot undercut the shell
+        # by moving the corners, but the buried faces can still be removed.
+        fixed = [v.index for v in source.data.vertices if v.index % 8]
+        source.vertex_groups.new(name="Corners").add(fixed, 1, "REPLACE")
+        bpy.context.view_layer.update()
+        origins = {}
+
+        def underestimate(surface):
+            # Misclassify one exposed key top along with all four buried bases.
+            for face in (7, 13):
+                origins[face] = surface.centers[surface.faces == face].mean(axis=0) + (0, 0, 1)
+            cost = np.where(np.isin(surface.faces, [6, 7, 12, 18, 24]), 0.0, 1.0)
+            return cost, cost, cost
+
+        def scattered_views(directions, size):
+            # One percent of the rays land on the missing top. Each view is
+            # admissible on its own but their aggregate must trigger a repair.
+            grid = np.tile(origins[13], (size, size, 1))
+            grid[::10, ::10] = origins[7]
+            yield grid.reshape((-1, 3)).tolist(), Vector((0, 0, -1))
+
+        with mock.patch.object(shell, "_visibility", underestimate), mock.patch.object(shell, "_views", scattered_views):
+            _, _, levels = g.generate(
+                bpy.context, [source], count=2, ratio=0.84,
+                settings_by_source={source: s.Settings(protected_group="Corners", outer_shell=True)},
+            )[0]
+        report = json.loads(levels[1][g.REDUCTION_KEY])
+        self.assertEqual(report["shell_triangles_saved"], 8)
+        self.assertEqual(report["shell_coverage_loss"], 0)
+        self.assertTrue(report["limited"])
+        ids = {item.value for item in levels[1].data.attributes["ID"].data}
+        self.assertEqual(ids, set(range(30)) - {6, 12, 18, 24})
         self.assertTrue(all(m.users for m in bpy.data.meshes))
 
     def test_transparent_object_override_and_custom_normals_use_regular_reduction(self):

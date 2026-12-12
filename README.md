@@ -11,7 +11,7 @@ the minimum version in the manifest is not a claim that every newer version is s
 Create independent editable LOD snapshots with Blender's Decimate modifier and optional passes for distant levels.
 
 > [!WARNING]
-> Version 0.8.0 targets **static meshes**, not automatic retopology or export.
+> Version 0.8.1 targets **static meshes**, not automatic retopology or export.
 > Creation never overwrites existing sets. Rebuilding or deleting a derived level requires confirmation.
 > Source and LOD0 are protected.
 > Profiles do not infer wood/metal roles from names and do not guarantee the full silhouette or holes.
@@ -207,7 +207,9 @@ not part names, object axes, a particular vertex group or a fixed triangle count
   replaces the solid PCA bounds test. The pass still checks part identities and fixed vertices. It tests
   26 independent views at twice the sampling resolution, counting misses, newly exposed backs and deep
   recesses. It rejects a 3×3 block of lost samples, more than 1/64 loss in any one view or more than 1/128
-  overall. The panel reports this sampled loss relative to the shell input, after any bend pass.
+  overall. If only the overall limit fails, the pass restores patches that recover the most missed samples
+  per triangle, then rechecks connectivity and all 26 views once. The panel reports sampled loss relative
+  to the shell input, after any bend pass.
 - If the shell misses the target, the regular guarded reduction also gets a chance from the same input.
   The smaller checked result wins. A skipped shell uses regular reduction. Examples include custom normals,
   unsupported or transparent shaders, inconsistent winding and inputs over 50,000 triangles at this step.
@@ -216,8 +218,9 @@ not part names, object axes, a particular vertex group or a fixed triangle count
 **Example:** the regular bend/Collapse rebuild stopped at **1,180** triangles. Outer Shell reached **700**
 from the same manually adjusted 1,628-triangle LOD2, keeping all 36 parts and 120 fixed positions.
 The test used **Hard Surface**, an existing contact protection group, **Transfer UV / Corner Fields** off,
-and both Far switches on LOD3 with **Bend Error 3.5%**. Generating all levels from the full mesh instead
-with relative targets **58% → 50% → 43%** gave **5,616 → 3,256 → 1,628 → 717–743** across 12 variants.
+and both Far switches on LOD3 with **Bend Error 3.5%**. Generating all levels from static full meshes
+with the same contact protection and relative targets **58% → 50% → 43%** gave
+**5,616 → 3,256 → 1,628 → 717–743** across 12 variants.
 
 Topology, authored Sharp marks and automatic paint locks can change the result. Keep critical contacts
 protected during earlier levels: an exterior cut cannot recover a detail already lost on LOD2. Inspect
@@ -433,11 +436,11 @@ Create a `dist/` directory if it does not exist, then use Blender's own extensio
 ```shell
 blender --background --factory-startup --command extension validate .
 blender --background --factory-startup --command extension build --source-dir . --output-dir dist
-blender --background --factory-startup --command extension validate dist/lod_gen-0.8.0.zip
-blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/check_package.py -- dist/lod_gen-0.8.0.zip --register --tests
+blender --background --factory-startup --command extension validate dist/lod_gen-0.8.1.zip
+blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/check_package.py -- dist/lod_gen-0.8.1.zip --register --tests
 ```
 
-Replace `0.8.0` with the version in `blender_manifest.toml` when it changes.
+Replace `0.8.1` with the version in `blender_manifest.toml` when it changes.
 NumPy is provided by the supported Blender distribution; the extension does not download dependencies.
 The `[build].paths` list controls the package contents; add new runtime modules/assets there.
 The installer excludes repository metadata, CI scripts and build output.
@@ -465,8 +468,8 @@ For a new release, update the version in `blender_manifest.toml` (and the legacy
 in `__init__.py` while it remains), then commit and push those changes before tagging. For example:
 
 ```shell
-git tag v0.8.0
-git push origin v0.8.0
+git tag v0.8.1
+git push origin v0.8.1
 ```
 
 If GitHub has disabled workflows in the fork, enable them in its **Actions** tab first.
