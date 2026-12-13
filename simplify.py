@@ -6,7 +6,7 @@ import math
 import uuid
 
 import numpy as np
-from . import appearance, far, shell
+from . import appearance, far, sections, shell
 
 
 PROFILES = (
@@ -31,6 +31,7 @@ class Settings:
     surface_transfer: bool = True
     far_error: float = 0.0
     outer_shell: bool = False
+    sections: str = "OFF"
 
     def encoded(self):
         values = {"profile": self.profile, "protected_group": self.protected_group,
@@ -39,7 +40,9 @@ class Settings:
             values["far_error"] = float(np.float32(self.far_error))
         if self.outer_shell:
             values["outer_shell"] = True
-        if self.profile != "GENERAL" or self.far_error or self.outer_shell:
+        if self.sections != "OFF":
+            values["sections"] = self.sections
+        if self.profile != "GENERAL" or self.far_error or self.outer_shell or self.sections != "OFF":
             values["bounds_error"] = float(np.float32(self.bounds_error))
         if self.profile == "HARD_SURFACE":
             values["planar_angle"] = float(np.float32(self.planar_angle))
@@ -67,6 +70,11 @@ class Report:
     shell_triangles_saved: int = 0
     shell_coverage_loss: float | None = None
     shell_skipped: bool = False
+    section_parts: int = 0
+    panel_joints: int = 0
+    section_triangles_saved: int = 0
+    sphere_boxes: int = 0
+    sections_applied: bool = False
 
     def encoded(self):
         return json.dumps(asdict(self), sort_keys=True)
@@ -90,6 +98,8 @@ def validate(settings, obj):
         raise ReductionError("Surface transfer must be enabled or disabled")
     if not isinstance(settings.outer_shell, bool):
         raise ReductionError("Outer Shell must be enabled or disabled")
+    if settings.sections not in tuple(item[0] for item in sections.MODES):
+        raise ReductionError("Choose a known section reduction mode")
     if settings.protected_group:
         group = obj.vertex_groups.get(settings.protected_group)
         if group is None:
@@ -106,7 +116,7 @@ def validate(settings, obj):
         settings.profile, settings.protected_group,
         float(np.float32(min(settings.planar_angle, math.radians(15)))),
         float(np.float32(settings.bounds_error)),
-        settings.surface_transfer, float(np.float32(settings.far_error)), settings.outer_shell,
+        settings.surface_transfer, float(np.float32(settings.far_error)), settings.outer_shell, settings.sections,
     )
 
 
@@ -204,7 +214,8 @@ class _Guard:
         self.settings = settings
         self.positions = _positions(mesh)
         self.parts, self.rendered = _parts(mesh)
-        self.guard_parts = settings.profile != "GENERAL" or bool(settings.far_error) or settings.outer_shell
+        self.guard_parts = (settings.profile != "GENERAL" or bool(settings.far_error)
+                            or settings.outer_shell or settings.sections != "OFF")
         self.anchors = {}
         if settings.protected_group:
             index = template.vertex_groups[settings.protected_group].index
@@ -354,6 +365,50 @@ class _Guard:
                 mesh.attributes.remove(attribute)
 
 
+def _reduce_sections(context, template, mesh, collection, staging, settings, evaluate, surface, requested):
+    guard = _Guard(mesh, template, settings)
+    if guard.user_anchor_count == len(mesh.vertices):
+        return None
+    _, crease_pins = _sharp_regions(mesh)
+    for index in crease_pins:
+        guard.anchors[index + 1] = tuple(mesh.vertices[index].co)
+    locked = surface.locked_vertices(mesh) if surface else []
+    channels = surface.channels if surface else ()
+    result = sections.partition(mesh, template, guard, locked, channels, staging, requested)
+    if not result:
+        return None
+    shape, remainder, cost, rings, grooves, boxes = result
+    count = _triangles(shape)
+    saved = cost - count
+    if remainder is None:
+        report = Report(settings.profile, cost, requested, count, guard.user_anchor_count, len(guard.parts),
+                        0, False, False, "")
+        accepted = shape
+    else:
+        # Collapse triangulates even untouched regions. Only pass unrecognized
+        # components through it, including any parts containing artist pins.
+        target = max(1, requested - count)
+        other, report = reduce(
+            context, template, remainder, collection, staging, min(1, target / _triangles(remainder)),
+            replace(settings, sections="OFF"), evaluate, requested_triangles=target,
+        )
+        accepted = sections.combine(shape, other, staging)
+        for temp in (shape, other, remainder):
+            staging.discard_mesh(temp)
+    total = _triangles(accepted)
+    limited = total > requested
+    return accepted, replace(
+        report, input_triangles=_triangles(mesh), requested_triangles=requested, actual_triangles=total,
+        sections_applied=True, section_parts=rings, panel_joints=grooves, section_triangles_saved=saved,
+        sphere_boxes=boxes,
+        guarded_components=len(guard.parts), limited=limited,
+        reason=(report.reason or "Regular sections or protected details limited reduction") if limited else "",
+        appearance_channels=tuple(c.name for c in channels), appearance_vertices=len(locked),
+        appearance_transferred=report.appearance_transferred or bool(saved and channels),
+        appearance_unhandled=surface.unhandled if surface else (),
+    )
+
+
 def reduce(
     context, template, input_mesh, collection, staging, ratio, settings, evaluate, surface=None,
     *, requested_triangles=None,
@@ -369,6 +424,15 @@ def reduce(
             surface = appearance.Reference(input_mesh, template)
     except appearance.TransferError as error:
         raise ReductionError(str(error)) from error
+    if settings.sections != "OFF":
+        # Occlusion queries for Outer Shell must see the entire mesh.
+        if not settings.outer_shell and requested < input_count:
+            result = _reduce_sections(
+                context, template, input_mesh, collection, staging, settings, evaluate, surface, requested,
+            )
+            if result is not None:
+                return result
+        settings = replace(settings, sections="OFF")
     locked = surface.locked_vertices(input_mesh) if surface else []
     guard = _Guard(input_mesh, template, settings, locked_vertices=locked)
     if requested > input_count or guard.user_anchor_count == len(input_mesh.vertices):

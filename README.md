@@ -8,10 +8,10 @@ Older versions, including 4.5, are no longer supported or tested. Future release
 the minimum version in the manifest is not a claim that every newer version is supported.
 
 **LODGen** is a Blender addon designed to simplify Level of Detail (LOD) creation for game assets.
-Create independent editable LOD snapshots with Blender's Decimate modifier and optional passes for distant levels.
+Create editable LOD snapshots with regular cross sections, Blender's Decimate modifier and optional passes for distant levels.
 
 > [!WARNING]
-> Version 0.8.2 targets **static meshes**, not automatic retopology or export.
+> Version 0.9.0 targets **static meshes**, not general-purpose retopology or export.
 > Creation never overwrites existing sets. Rebuilding or deleting a derived level requires confirmation.
 > Source and LOD0 are protected.
 > Profiles do not infer wood/metal roles from names and do not guarantee the full silhouette or holes.
@@ -32,6 +32,7 @@ Select source meshes in Object Mode, add them to the list, then create a new LOD
 - Individual triangle budgets per level, relative to the previous LOD or to LOD0.
   The default schedule is `100% → 50% → 25%`.
 - **LOD Count** slider from 1 to 8, including LOD0. New sets default to **LOD0–LOD2**.
+- Per-level **Shape** control for round tubes, hoops, simple spheres and repeated narrow panel joints.
 - Delete one previewed LOD1+ and renumber later levels without rebuilding them. Supports Undo/Redo.
 - **Far LOD · Straighten Bends** removes shallow curvature from long parts. Enabled on LOD3 if planned.
 - **Far LOD · Outer Shell** (experimental, off by default) trims low-visibility surfaces of distant opaque props.
@@ -75,7 +76,7 @@ The fork refuses registration if LODGen's Scene properties are already present.
 1. In **Object Mode**, select visible static source meshes.
 2. Click **Add Selected Meshes** in **3D View → Sidebar → Create → LODGen**.
 3. Set **LOD Count** and **Default New-Level Ratio**; defaults are `3` and `0.5`.
-4. Select each planned LOD to adjust **Target (%)**, **Far LOD** and optionally **Materials**.
+4. Select each planned LOD to adjust **Target (%)**, **Shape**, **Far LOD** and optionally **Materials**.
 5. Click **Create New LOD Sets**.
 6. Select a source entry, then a **Source / LOD0 / LOD1 / …** row to preview/select it in the viewport.
 
@@ -92,7 +93,7 @@ level becomes active. **Ctrl+Z** restores the deleted level, its edits and its r
 The minus button next to the source list still only removes the list entry.
 
 Deleting a middle level closes the gap. For example, deleting LOD1 makes the former LOD2 the new LOD1.
-Higher levels keep their meshes, materials, Far settings and percentages. Relative budgets now refer to
+Higher levels keep their meshes, materials, Shape and Far settings and percentages. Relative budgets now refer to
 the new previous level. Standard object and collection names follow the new numbers; custom names stay intact.
 Deletion requires a dedicated, local level collection and verified mesh ownership. Shared or pinned mesh
 data is retained; a later shared mesh cannot be renumbered. A changed target invalidates the confirmation.
@@ -149,8 +150,47 @@ Legacy sets import their saved rebuild ratio/reduction request where available, 
 No old set is automatically rebuilt or adopted by name.
 
 The profile, protection group and transfer settings are **shared by that source entry**.
-The target percentage, both **Far LOD** switches, **Bend Error (%)** and material settings belong to the selected level.
+The target percentage, **Shape**, both **Far LOD** switches, **Bend Error (%)** and material settings belong to the selected level.
 Changing settings alone never replaces a mesh. Existing levels have separate geometry and material actions.
+
+### Shape · tubes, spheres and panel joints
+
+| Shape | When to use it |
+|---|---|
+| **Regular Sections** | New LOD1 default. Reduce whole cross sections along a straight or curved tube, keep its sides evenly spaced and retain repeated narrow panel grooves. |
+| **Simplify Details** | New LOD2+ default. Allow four-sided sections on bends and replace narrow grooves with one shared panel edge. At low budgets a simple untextured sphere can become a box. |
+| **Classic** | Apply the selected profile to the whole mesh. This is the default for older rows without a saved Shape and for Python calls without an explicit mode. |
+
+For an existing set, select **LOD1 → Regular Sections** and rebuild it, then select **LOD2 → Simplify Details**
+and rebuild that level. Review each target's hand edits before replacement. The second pass needs the regular
+geometry from the first; it cannot reliably reconstruct a tube from an already irregular collapsed mesh.
+
+The pass follows complete quad strips, including rings around a closed path, open tube ends, planar caps and
+the poles of a UV sphere. It can recover a fully triangulated grid when cap boundaries and diagonal pairs are
+unambiguous. Object names and material names play no role. A 16-sided cylinder at successive 50% targets can
+become an 8-sided prism and then a 4-sided prism (8 vertices, 6 quads, 12 triangles). It stops there rather
+than collapsing the four corners further. Curved tubes keep multiple sections along the bend.
+
+- Shape checks **Bounds Error (%)** on each recognized part, including under **General**. Complete rings,
+  kept panels and minimum shapes can put the result above or below target. The remaining triangle budget
+  goes to the selected profile and optional **Straighten Bends** on other parts. **Outer Shell** takes
+  precedence over Shape because its exposure tests need the whole object.
+- Side corners are sampled within the original cells, separately on either side of a UV cut. A narrow
+  same-material joint can disappear even when its tint differs: the wider panels keep their own UVs and
+  colors. A **Protect Group** pin excludes the whole connected part from resampling. Ambiguous grids,
+  unsupported cuts and other unmatched parts use the regular profile. Check thin contacts in the viewport.
+- At a local target of 20 triangles or less, **Simplify Details** can fit a box to a closed, nearly spherical
+  solid, including a low-resolution icosphere. This conversion is restricted to plain inputs without material
+  slots, vertex groups, custom normals or marked cuts. A single UV map on a standalone sphere gets six padded
+  face charts; a shared atlas or additional maps disable the conversion.
+- The last result reports Shape savings, reduced parts, merged joints and sphere replacements. For example,
+  a prop with a curved handle, two brackets, two hoops and 14 panel joints went from **2,396 → 1,196 → 584**
+  triangles at relative 50% targets. The five round parts went to six sides, then four. The joints remained
+  on LOD1 and disappeared on LOD2.
+
+For Python creation pass `sections_by_source={obj: {1: "RINGS", 2: "COARSE"}}` to `generation.generate`.
+For one rebuild, pass the same `simplify.Settings(sections="COARSE")` to preparation and confirmation.
+`"OFF"` selects Classic.
 
 ### Far LOD · Straighten Bends
 
@@ -303,8 +343,8 @@ or make a non-tiling texture seamless. Use **Protect Group** for edges that must
 To update levels made with an older transfer, rebuild **LOD1**, then **LOD2** and so on in order.
 Review any hand edits to each target first: a rebuild replaces that level's mesh.
 
-Creation references the fixed LOD0 snapshot until a successful bend or shell pass. Straightened sides can span
-several tiled charts and shell cuts create new boundaries, so the checked result becomes the next reference.
+Creation references the fixed LOD0 snapshot until a Shape, bend or shell pass takes effect. Resampled sections
+and straightened sides can span old cells and shell cuts create new boundaries, so the checked result becomes the next reference.
 A confirmed rebuild starts from the current previous level, including that level's hand edits.
 Source/LOD0 are not rewrapped, clamped,
 recolored or changed. Unused legacy UV maps/attributes are retained natively, not silently deleted.
@@ -444,18 +484,18 @@ Create a `dist/` directory if it does not exist, then use Blender's own extensio
 ```shell
 blender --background --factory-startup --command extension validate .
 blender --background --factory-startup --command extension build --source-dir . --output-dir dist
-blender --background --factory-startup --command extension validate dist/lod_gen-0.8.2.zip
-blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/check_package.py -- dist/lod_gen-0.8.2.zip --register --tests
+blender --background --factory-startup --command extension validate dist/lod_gen-0.9.0.zip
+blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/check_package.py -- dist/lod_gen-0.9.0.zip --register --tests
 ```
 
-Replace `0.8.2` with the version in `blender_manifest.toml` when it changes.
+Replace `0.9.0` with the version in `blender_manifest.toml` when it changes.
 NumPy is provided by the supported Blender distribution; the extension does not download dependencies.
 The `[build].paths` list controls the package contents; add new runtime modules/assets there.
 The installer excludes repository metadata, CI scripts and build output.
 The check imports the built ZIP from a temporary directory and enables/disables twice through
 Blender's native addon loader (including restricted registration and pending-timer cleanup).
 With `--tests`, it also runs synthetic scenes from `tests/`, covering level counts, deletion, renumbering,
-budgets, data preservation,
+budgets, data preservation, triangulated and curved sections, sphere reduction, panel joints,
 ownership, rollback, context guards, list selection, bend limits, shell coverage, Sharp boundaries, UV seams, material restoration,
 tiling, packed image sampling, texture resizing, atlas compatibility and single-level rebuild behavior,
 including native Undo/Redo snapshots.
@@ -476,8 +516,8 @@ For a new release, update the version in `blender_manifest.toml` (and the legacy
 in `__init__.py` while it remains), then commit and push those changes before tagging. For example:
 
 ```shell
-git tag v0.8.2
-git push origin v0.8.2
+git tag v0.9.0
+git push origin v0.9.0
 ```
 
 If GitHub has disabled workflows in the fork, enable them in its **Actions** tab first.

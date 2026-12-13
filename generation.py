@@ -241,7 +241,7 @@ def _reduce_mesh(
 
 def generate(
     context, sources, ratio=0.5, count=3, *, settings_by_source=None, budgets_by_source=None,
-    far_errors_by_source=None, materials_by_source=None, shells_by_source=None,
+    far_errors_by_source=None, materials_by_source=None, shells_by_source=None, sections_by_source=None,
 ):
     """All-or-nothing creation; sources, context and previous results stay intact."""
     sources = _preflight(context, list(sources), ratio, count)
@@ -272,10 +272,14 @@ def generate(
         shells = (shells_by_source or {}).get(source, {})
         if not isinstance(shells, dict) or any(type(level) is not int or not 1 <= level < count for level in shells):
             raise GenerationError("Outer Shell settings must refer to a derived level in this set")
-        for level in errors.keys() | shells.keys():
+        sections = (sections_by_source or {}).get(source, {})
+        if not isinstance(sections, dict) or any(type(level) is not int or not 1 <= level < count for level in sections):
+            raise GenerationError("Section settings must refer to a derived level in this set")
+        for level in errors.keys() | shells.keys() | sections.keys():
             base = recipes[source]
             overrides[source, level] = _validate_settings(replace(
                 base, far_error=errors.get(level, base.far_error), outer_shell=shells.get(level, base.outer_shell),
+                sections=sections.get(level, base.sections),
             ), source)
         try:
             schedule = tuple(
@@ -311,7 +315,7 @@ def generate(
                 settings = overrides.get((source, level), recipes[source])
                 report = None
                 if level == 0:
-                    settings = replace(settings, far_error=0, outer_shell=False)
+                    settings = replace(settings, far_error=0, outer_shell=False, sections="OFF")
                     mesh = _evaluated_mesh(context, source, staging)
                 else:
                     budget = schedules[source][level - 1]
@@ -352,8 +356,9 @@ def generate(
                 objects.append(obj)
                 counts.append(triangles)
                 previous_mesh = mesh
-                if surface and (level == count - 1 or report.straightened_parts or report.shell_triangles_saved):
-                    # Chords can span charts, and shell cuts create new borders.
+                if surface and (level == count - 1 or report.straightened_parts or report.shell_triangles_saved
+                                or report.sections_applied):
+                    # New sections, chords and shell cuts can change charts and borders.
                     # Sample the checked result when deriving the next level.
                     for snapshot in objects[1:]:
                         surface.strip(snapshot.data)

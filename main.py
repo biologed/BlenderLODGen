@@ -13,6 +13,7 @@ from . import rebuild as rebuilding
 from . import simplify
 from . import budgets
 from . import materials
+from . import sections
 
 
 _sync_depth = 0
@@ -81,7 +82,7 @@ def _saved_budget(obj, default):
     return default
 
 
-def _saved_far_settings(obj):
+def _saved_shape_settings(obj):
     if obj is not None:
         try:
             recipe = json.loads(obj.get(generation.RECIPE_KEY, "{}"))
@@ -89,10 +90,13 @@ def _saved_far_settings(obj):
                 error = recipe.get("far_error")
                 if type(error) not in (float, int) or not 0 < error <= 0.05 + 1e-8:
                     error = 0
-                return error, recipe.get("outer_shell") is True
+                mode = recipe.get("sections")
+                if mode not in tuple(item[0] for item in sections.MODES):
+                    mode = "OFF"
+                return error, recipe.get("outer_shell") is True, mode
         except (ValueError, TypeError):
             pass
-    return 0, False
+    return 0, False, "OFF"
 
 
 def _sync_levels(entry, *, reset=False):
@@ -122,8 +126,9 @@ def _sync_levels(entry, *, reset=False):
                 continue
             if root is None:
                 row.far_lod = row.level == 3
+                row.sections = "RINGS" if row.level == 1 else "COARSE"
             else:
-                error, row.outer_shell = _saved_far_settings(_level_object(entry, row.level))
+                error, row.outer_shell, row.sections = _saved_shape_settings(_level_object(entry, row.level))
                 if error:
                     row.far_lod = True
                     row.bend_error_percent = error * 100
@@ -282,6 +287,7 @@ class LODGenLevel(PropertyGroup):
         update=_percent_changed,
     )
     budget_edited: BoolProperty(default=False, options={"HIDDEN"})
+    sections: EnumProperty(name="Shape", items=sections.MODES, default="OFF")
     far_lod: BoolProperty(
         name="Far LOD · Straighten Bends", default=False,
         description="Only this level: simplify shallow bends on long parts before Collapse; may finish below target",
@@ -347,7 +353,7 @@ def _entry_settings(entry, level=None):
     return simplify.Settings(
         entry.profile, entry.protected_group, entry.planar_angle, entry.bounds_error_percent / 100,
         entry.surface_transfer, row.bend_error_percent / 100 if row and row.far_lod else 0,
-        bool(row and row.outer_shell),
+        bool(row and row.outer_shell), row.sections if row else "OFF",
     )
 
 
@@ -586,6 +592,10 @@ class LODGEN_OT_GenerateLODs(Operator):
                     entry.object_ref: {row.level: True for row in entry.levels if row.level > 0 and row.outer_shell}
                     for entry in props.objects if entry.object_ref is not None
                 },
+                sections_by_source={
+                    entry.object_ref: {row.level: row.sections for row in entry.levels if row.level > 0}
+                    for entry in props.objects if entry.object_ref is not None
+                },
                 materials_by_source={
                     entry.object_ref: {
                         row.level: _material_settings(row) for row in entry.levels
@@ -801,6 +811,8 @@ class LODGEN_OT_Rebuild(Operator):
         layout.label(text=f"Input: LOD{self.level - 1}, {self.input_triangles:,} tri")
         recipe = json.loads(self.recipe_label) if self.recipe_label else {}
         layout.label(text=f"Profile: {recipe.get('profile', 'GENERAL')}")
+        if recipe.get("sections") and not recipe.get("outer_shell"):
+            layout.label(text="Shape: " + next(name for key, name, _ in sections.MODES if key == recipe["sections"]))
         if recipe.get("far_error") and self.requested_triangles < self.input_triangles and not self.all_fixed:
             layout.label(text=f"Far LOD: bend pass up to {recipe['far_error']:.2%} of part length")
             layout.label(text="Straightening can finish below the requested target.")
@@ -1046,6 +1058,11 @@ class LODGEN_PT_MainPanel(Panel):
                 level = selected.level
                 box.label(text=f"LOD{level} · next operation")
                 box.prop(selected, "remaining_percent")
+                shape = box.row()
+                shape.enabled = not selected.outer_shell
+                shape.prop(selected, "sections")
+                if selected.outer_shell:
+                    box.label(text="Outer Shell uses the full mesh", icon="INFO")
                 box.prop(selected, "far_lod")
                 if selected.far_lod:
                     box.prop(selected, "bend_error_percent")
@@ -1090,6 +1107,14 @@ class LODGEN_PT_MainPanel(Panel):
                     box.separator()
                     box.label(text=f"Last target: {report['requested_triangles']:,} tri")
                     box.label(text=f"Last result: {report['actual_triangles']:,} tri")
+                    if type(report.get("section_triangles_saved")) is int and report["section_triangles_saved"]:
+                        box.label(text=f"Shape pass: −{report['section_triangles_saved']:,} tri")
+                        if report.get("section_parts"):
+                            box.label(text=f"Regular sections: {report['section_parts']} parts")
+                        if report.get("panel_joints"):
+                            box.label(text=f"Panel joints merged: {report['panel_joints']}")
+                        if report.get("sphere_boxes"):
+                            box.label(text=f"Spheres to boxes: {report['sphere_boxes']}")
                     if type(report.get("bend_triangles_saved")) is int and report["bend_triangles_saved"]:
                         box.label(text=f"Bend pass: −{report['bend_triangles_saved']:,} tri")
                     if type(report.get("shell_triangles_saved")) is int and report["shell_triangles_saved"]:
@@ -1125,7 +1150,7 @@ class LODGEN_PT_MainPanel(Panel):
                 box.prop(entry, "surface_transfer")
                 if entry.profile == "HARD_SURFACE":
                     box.prop(entry, "planar_angle")
-                if entry.profile != "GENERAL" or selected.far_lod or selected.outer_shell:
+                if entry.profile != "GENERAL" or selected.far_lod or selected.outer_shell or selected.sections != "OFF":
                     box.prop(entry, "bounds_error_percent")
                 previous = _level_object(entry, selected.level - 1) if selected.level > 0 else None
                 box.prop_search(entry, "protected_group", previous or source, "vertex_groups")
