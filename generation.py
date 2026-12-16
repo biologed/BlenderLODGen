@@ -402,21 +402,37 @@ def _preview_eyes(layer, collections, owned, levels):
     return eyes + best if best is not None else None
 
 
+def _preview_levels(root):
+    set_id = root.get(SET_KEY)
+    return [
+        obj for obj in root.all_objects
+        if set_id and obj.type == "MESH" and obj.get(SET_KEY) == set_id and type(obj.get(LEVEL_KEY)) is int
+    ]
+
+
+def _other_previews(scene, source, sources):
+    """Only listed meshes and their own snapshots, even in shared collections."""
+    peers = {obj for obj in sources if obj and obj != source and obj.type == "MESH" and not obj.get(SET_KEY)}
+    if not peers:
+        return
+    yield from peers
+    # Walk the collection tree once, not once per list entry.
+    for root in _collections(scene.collection):
+        if root.get(SCHEMA_KEY) == SCHEMA and root.get(SOURCE_KEY) in peers:
+            yield from _preview_levels(root)
+
+
 def preview_target(context, source, level):
     """Resolve and validate a preview without changing visibility or selection."""
     if context.mode != "OBJECT":
         raise GenerationError("Switch to Object Mode before previewing a level")
-    if source is None or source.name not in context.view_layer.objects:
+    if source is None or source.type != "MESH" or source.name not in context.view_layer.objects:
         raise GenerationError("The source is not available in the active view layer")
     roots = source_sets(context.scene, source)
-    if len(roots) != 1:
+    if len(roots) > 1 or (not roots and (level != -1 or source.get(SET_KEY))):
         raise GenerationError("Expected one LOD set for this source")
-    root = roots[0]
-    objects = [
-        obj for obj in root.all_objects
-        if obj.get(SET_KEY) == root.get(SET_KEY)
-        and isinstance(obj.get(LEVEL_KEY), int)
-    ]
+    root = roots[0] if roots else None
+    objects = _preview_levels(root) if root else []
     if level == -1:
         target = source
     else:
@@ -431,8 +447,8 @@ def preview_target(context, source, level):
     return target, objects, eyes
 
 
-def preview(context, source, level):
-    """Show an owned snapshot or the source in this view layer, never for render."""
+def preview(context, source, level, *, sources=()):
+    """Preview one mesh in this view layer, optionally isolating it within a source list."""
     target, objects, eyes = preview_target(context, source, level)
     for layer in eyes:
         layer.hide_viewport = False
@@ -444,6 +460,9 @@ def preview(context, source, level):
         target.local_view_set(viewport, True)
     for obj in context.selected_objects:
         obj.select_set(False, view_layer=context.view_layer)
+    for obj in _other_previews(context.scene, source, sources):
+        if obj != target and obj.visible_get(view_layer=context.view_layer):
+            obj.hide_set(True, view_layer=context.view_layer)
     for obj in objects:
         if obj.name in context.view_layer.objects:
             obj.hide_set(obj != target, view_layer=context.view_layer)

@@ -442,12 +442,84 @@ class LevelListTests(SceneTestCase):
         second, _, second_levels = self.generate(self.sphere("Second"), count=4)
         second_entry = self.add_entry(second)
         second_entry.level_index = 4
+        managed = [first, second, *first_levels, *second_levels]
+        self.assertEqual([o for o in managed if not o.hide_get()], [second_levels[3]])
         bpy.context.scene.lodgen_list_index = 0
         self.assertIs(bpy.context.view_layer.objects.active, first_levels[2])
+        self.assertEqual([o for o in managed if not o.hide_get()], [first_levels[2]])
         self.assertEqual(first_entry.level_index, 3)
         bpy.context.scene.lodgen_list_index = 1
         self.assertIs(bpy.context.view_layer.objects.active, second_levels[3])
+        self.assertEqual([o for o in managed if not o.hide_get()], [second_levels[3]])
         self.assertEqual(second_entry.level_index, 4)
+
+    def test_mesh_navigation_isolates_only_listed_meshes_and_their_levels_in_this_layer(self):
+        first, root, levels = self.generate(self.sphere("First"))
+        second, _, other_levels = self.generate(self.sphere("Second"))
+        self.add_entry(first)
+        self.add_entry(second)
+        first.name = "Renamed"
+        levels[2].name = "Custom name"
+        foreign = self.sphere("First_LOD2")
+        root.objects.link(foreign)
+        outside, _, outside_levels = self.generate(self.sphere("Outside"))
+        levels[2].hide_set(False)
+        outside_levels[1].hide_set(False)
+        second.hide_set(True)
+        other_layer = bpy.context.scene.view_layers.new("Other")
+        bpy.context.view_layer.update()
+        managed = [first, second, *levels, *other_levels]
+        def untouched():
+            return (
+                [o.hide_get(view_layer=other_layer) for o in managed],
+                [o.hide_render for o in managed],
+                [o.hide_get() for o in [foreign, outside, *outside_levels]],
+            )
+        before = untouched()
+        bpy.context.scene.lodgen_list_index = 1
+        self.assertEqual([o for o in managed if not o.hide_get()], [second])
+        self.assertEqual(bpy.context.selected_objects, [second])
+        levels[0].hide_set(False)
+        self.assertEqual(bpy.ops.lodgen.preview(level=1), {"FINISHED"})
+        self.assertEqual([o for o in managed if not o.hide_get()], [other_levels[1]])
+        self.assertEqual(before, untouched())
+
+    def test_failed_mesh_switch_leaves_the_previous_preview_in_place(self):
+        first, _, levels = self.generate(self.sphere("First"))
+        second, _, other_levels = self.generate(self.sphere("Second"))
+        self.add_entry(second)
+        self.add_entry(first).level_index = 2
+        second.hide_select = True
+        managed = [first, second, *levels, *other_levels]
+        before = context_record(), [o.hide_get() for o in managed]
+        bpy.context.scene.lodgen_list_index = 0
+        self.assertTrue(ui._active_entry(bpy.context).ui_message)
+        self.assertEqual(before, (context_record(), [o.hide_get() for o in managed]))
+        self.assertTrue(ui._previewing(bpy.context, levels[1]))
+
+    def test_browsing_planned_meshes_keeps_batch_generation_and_visibility(self):
+        first, second = self.sphere("First"), self.sphere("Second")
+        first.select_set(True)
+        before = context_record()
+        self.assertEqual(bpy.ops.lodgen.add_selected(), {"FINISHED"})
+        self.assertEqual(before, context_record())
+        scene = bpy.context.scene
+        entries = scene.lodgen_props.objects
+        entries[0].level_index = 3
+        for index in (0, 1, 0):
+            scene.lodgen_list_index = index
+            target = entries[index].object_ref
+            self.assertEqual([o for o in (first, second) if not o.hide_get()], [target])
+            self.assertTrue(ui._previewing(bpy.context, target))
+        self.assertEqual(entries[0].level_index, 3)
+        before = context_record(), [source_record(o) for o in (first, second)]
+        entries[1].levels[2].remaining_percent = 0
+        self.assertEqual(bpy.ops.lodgen.generate_lods(), {"CANCELLED"})
+        self.assertEqual(before, (context_record(), [source_record(o) for o in (first, second)]))
+        entries[1].levels[2].remaining_percent = 50
+        self.assertEqual(bpy.ops.lodgen.generate_lods(), {"FINISHED"})
+        self.assertEqual(before, (context_record(), [source_record(o) for o in (first, second)]))
+        self.assertTrue(all(len(g.source_sets(scene, o)) == 1 for o in (first, second)))
 
     def test_absolute_saved_budgets_are_imported_and_not_reset_on_refresh(self):
         source = self.sphere()

@@ -11,7 +11,7 @@ the minimum version in the manifest is not a claim that every newer version is s
 Create editable LOD snapshots with regular cross sections, Blender's Decimate modifier and optional passes for distant levels.
 
 > [!WARNING]
-> Version 0.9.0 targets **static meshes**, not general-purpose retopology or export.
+> Version 0.9.1 targets **static meshes**, not general-purpose retopology or export.
 > Creation never overwrites existing sets. Rebuilding or deleting a derived level requires confirmation.
 > Source and LOD0 are protected.
 > Profiles do not infer wood/metal roles from names and do not guarantee the full silhouette or holes.
@@ -41,7 +41,7 @@ Select source meshes in Object Mode, add them to the list, then create a new LOD
   Source modifiers and source geometry are not applied or edited.
 - Ownership uses metadata and a source datablock reference, never collection names or stripped `.001` suffixes.
 - All newly created data is rolled back if any source fails; temporary meshes are removed on success.
-- Scrollable Source/LOD list in **N → Create → LODGen**: selecting a row previews/selects its object.
+- Mesh and LOD lists in **N → Create → LODGen**: preview one listed mesh at a time, remembering its selected level.
 - Confirmed rebuild of one derived level from the previous LOD, with stale-confirmation checks and rollback.
 - Per-source General / Hard Surface / Thin Parts recipes and explicit binary-weight protection groups.
 - Automatic preservation of **Mark Sharp** boundaries during creation, Far LOD and single-level rebuilds.
@@ -78,7 +78,7 @@ The fork refuses registration if LODGen's Scene properties are already present.
 3. Set **LOD Count** and **Default New-Level Ratio**; defaults are `3` and `0.5`.
 4. Select each planned LOD to adjust **Target (%)**, **Shape**, **Far LOD** and optionally **Materials**.
 5. Click **Create New LOD Sets**.
-6. Select a source entry, then a **Source / LOD0 / LOD1 / …** row to preview/select it in the viewport.
+6. Select a mesh in the upper list, then a **Source / LOD0 / LOD1 / …** row to preview it in the viewport.
 
 ### Choosing the count and deleting a level
 
@@ -100,7 +100,12 @@ data is retained; a later shared mesh cannot be renumbered. A changed target inv
 
 ### Level list and triangle budgets
 
-The level list replaces the grid of preview buttons and the separate target-LOD number.
+In **Object Mode**, switching meshes in the upper list shows and selects the last level you picked
+for that mesh. Switching either list hides the other listed sources and their LODs in the active view layer.
+Meshes outside the list stay visible if they were visible before, even in the same collection.
+Before generation, switching meshes shows the source while keeping its planned level selected for editing.
+Adding a batch to the list preserves the viewport selection.
+
 The selected derived row exposes its own **Target (%)** and **Rebuild Selected LOD…** action.
 Source and LOD0 are protected and have no rebuild button. Planned rows have no viewport object yet.
 Selection only changes preview/selection in Object Mode, never geometry or render flags.
@@ -465,7 +470,11 @@ For this safety stage:
 - Old upstream LODGen collections and unrelated objects are not adopted, cleared or migrated.
 - After editing Source, its snapshots do not update automatically. Rebuild updates only the explicitly selected derived level.
   Updating LOD0 from Source or rebuilding an entire chain is not implemented.
-- Sources must be local, visible static meshes. Shape keys, animated data, constraints, rigs,
+- Sources must be local static meshes. **Create New LOD Sets** temporarily opens and restores the
+  object eyes of listed sources in the active view layer so browsing a batch doesn't prevent creation.
+  Hidden parent collections, viewport restrictions and exclusions still block creation. The Python
+  `generation.generate()` API requires visible sources.
+  Shape keys, animated data, constraints, rigs,
   Geometry Nodes, simulation modifiers, library overrides, physics bodies, instancing and bone/vertex parenting
   are rejected instead of silently baking unsupported behavior.
 - Other supported modifiers are evaluated at the current frame. The snapshots are not live modifier stacks;
@@ -484,11 +493,11 @@ Create a `dist/` directory if it does not exist, then use Blender's own extensio
 ```shell
 blender --background --factory-startup --command extension validate .
 blender --background --factory-startup --command extension build --source-dir . --output-dir dist
-blender --background --factory-startup --command extension validate dist/lod_gen-0.9.0.zip
-blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/check_package.py -- dist/lod_gen-0.9.0.zip --register --tests
+blender --background --factory-startup --command extension validate dist/lod_gen-0.9.1.zip
+blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/check_package.py -- dist/lod_gen-0.9.1.zip --register --tests
 ```
 
-Replace `0.9.0` with the version in `blender_manifest.toml` when it changes.
+Replace `0.9.1` with the version in `blender_manifest.toml` when it changes.
 NumPy is provided by the supported Blender distribution; the extension does not download dependencies.
 The `[build].paths` list controls the package contents; add new runtime modules/assets there.
 The installer excludes repository metadata, CI scripts and build output.
@@ -516,8 +525,8 @@ For a new release, update the version in `blender_manifest.toml` (and the legacy
 in `__init__.py` while it remains), then commit and push those changes before tagging. For example:
 
 ```shell
-git tag v0.9.0
-git push origin v0.9.0
+git tag v0.9.1
+git push origin v0.9.1
 ```
 
 If GitHub has disabled workflows in the fork, enable them in its **Actions** tab first.

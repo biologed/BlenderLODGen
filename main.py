@@ -256,17 +256,27 @@ def _count_changed(props, context):
                 _sync_levels(entry)
 
 
-def _preview_selection(entry, context):
+def _preview_entry(context, entry, level):
+    generation.preview(
+        context, entry.object_ref, level,
+        sources=(item.object_ref for item in context.scene.lodgen_props.objects),
+    )
+
+
+def _preview_selection(entry, context, *, source_changed=False):
     if _sync_depth or context is None or context.scene != entry.id_data:
         return
     row = _active_level(entry)
     if row is None:
         return
     entry.ui_message = ""
-    if _root(entry) is None:
-        return  # Planned rows do not yet have viewport objects.
+    level = row.level
+    if level >= 0 and _root(entry) is None:
+        if not source_changed:
+            return  # Editing a planned row has no viewport side effects.
+        level = -1  # The source itself exists even before the first build.
     try:
-        generation.preview(context, entry.object_ref, row.level)
+        _preview_entry(context, entry, level)
     except generation.GenerationError as error:
         entry.ui_message = str(error)
 
@@ -276,7 +286,7 @@ def _source_index_changed(scene, context):
         entry = _active_entry(context) if context and context.scene == scene else None
         if entry:
             _sync_levels(entry)
-            _preview_selection(entry, context)
+            _preview_selection(entry, context, source_changed=True)
 
 
 class LODGenLevel(PropertyGroup):
@@ -530,8 +540,11 @@ class LODGEN_OT_AddSelected(Operator):
                 continue
             if not any(item.object_ref == obj for item in props.objects):
                 props.objects.add().object_ref = obj
-                context.scene.lodgen_list_index = len(props.objects) - 1
                 added += 1
+        if added:
+            # Adding a batch is not list navigation. Keep the viewport selection.
+            with _quiet_updates():
+                context.scene.lodgen_list_index = len(props.objects) - 1
         self.report({"INFO"}, f"Added {added} source mesh(es)")
         return {"FINISHED"}
 
@@ -550,7 +563,8 @@ class LODGEN_OT_RemoveSelected(Operator):
     def execute(self, context):
         props = context.scene.lodgen_props
         props.objects.remove(context.scene.lodgen_list_index)
-        context.scene.lodgen_list_index = max(0, min(context.scene.lodgen_list_index, len(props.objects) - 1))
+        with _quiet_updates():
+            context.scene.lodgen_list_index = max(0, min(context.scene.lodgen_list_index, len(props.objects) - 1))
         return {"FINISHED"}
 
 
@@ -566,9 +580,19 @@ class LODGEN_OT_GenerateLODs(Operator):
 
     def execute(self, context):
         props = context.scene.lodgen_props
+        hidden = []
         try:
+            # List navigation can close the local eye on planned sources.
+            # Evaluate the whole listed batch, retaining all other visibility guards.
             for entry in props.objects:
                 _sync_levels(entry)
+                obj = entry.object_ref
+                if (obj and obj.type == "MESH" and obj.name in context.view_layer.objects
+                        and obj.hide_get(view_layer=context.view_layer) and _root(entry) is None):
+                    hidden.append(obj)
+                    obj.hide_set(False, view_layer=context.view_layer)
+            if hidden:
+                context.view_layer.update()
             results = generation.generate(
                 context,
                 [item.object_ref for item in props.objects],
@@ -609,6 +633,9 @@ class LODGEN_OT_GenerateLODs(Operator):
         except Exception as error:
             self.report({"ERROR"}, f"Generation failed; new data rolled back: {error}")
             return {"CANCELLED"}
+        finally:
+            for obj in hidden:
+                obj.hide_set(True, view_layer=context.view_layer)
         self.report({"INFO"}, f"Created {len(results)} LOD set(s); use Preview to inspect them")
         limited = [
             obj for _, _, levels in results for obj in levels[1:]
@@ -627,7 +654,7 @@ class LODGEN_OT_GenerateLODs(Operator):
 class LODGEN_OT_Preview(Operator):
     bl_idname = "lodgen.preview"
     bl_label = "Preview LOD"
-    bl_description = "Show and select this level in the active view layer; render visibility is unchanged"
+    bl_description = "Show only this mesh and level from the list in the active view layer"
     bl_options = {"REGISTER", "UNDO"}
 
     level: IntProperty(default=-1, min=-1, max=generation.MAX_LEVELS - 1)
@@ -638,7 +665,7 @@ class LODGEN_OT_Preview(Operator):
 
     def execute(self, context):
         try:
-            generation.preview(context, _active_source(context), self.level)
+            _preview_entry(context, _active_entry(context), self.level)
         except generation.GenerationError as error:
             self.report({"WARNING"}, str(error))
             return {"CANCELLED"}
